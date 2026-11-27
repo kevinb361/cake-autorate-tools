@@ -5,8 +5,12 @@ only the fakes and links to the real local tools in HOST_TOOLS, resolved from th
 depend on where a runner keeps jq or awk, and a real network tool can never be reached. Timing knobs are shortened
 through the CAPACITY_SWEEP_*_SEC environment variables.
 
-The tests in this module must not run concurrently with each other: the script's competing-load check sees the
-fake iperf3 clients of other tests. The project's pytest config (--dist=loadfile) keeps a module on one worker.
+The script's competing-load check reads the process table. A host that is never quiet (an irtt client stream, another
+test's fake iperf3 client) must not decide these tests, so `pgrep` is a fake that runs the real pgrep (linked as
+`pgrep.real`) with the script's exact arguments and keeps only the processes this test started through its fakes.
+Each fake load tool registers "PID STARTTIME" in $FAKE_DIR/procs; a listed process counts only while its PID still has
+that start time, so a reused PID is never this test's process. The product's pattern, real command-line matching and
+failed-check handling stay exercised.
 """
 
 from __future__ import annotations
@@ -30,9 +34,22 @@ ADVISOR_HEADER = (
     "loss_pct,shaped_dl_min,shaped_dl_max,cake_dl_peak_delay_ms,max_dl_config_kbps"
 )
 
+# Registers the calling script's process as one of this test's own: "PID STARTTIME" (field 22 of /proc/PID/stat; the
+# fields after the parenthesised command name start at field 3, so it is index 19 there).
+REGISTER = r"""register() {
+  local s f
+  s=$(cat "/proc/$$/stat") || exit 90
+  s=${s##*) }
+  read -r -a f <<< "$s"
+  [[ ${f[19]} =~ ^[0-9]+$ ]] || exit 90
+  echo "$$ ${f[19]}" >> "$FAKE_DIR/procs"
+}
+register
+"""
+
 FAKE_IPERF3 = r"""#!/usr/bin/env bash
 echo $$ >> "$FAKE_DIR/iperf3.pids"
-t=0; o=0
+""" + REGISTER + r"""t=0; o=0
 while [ $# -gt 0 ]; do
   case $1 in -t) t=$2; shift ;; -O) o=$2; shift ;; esac
   shift
@@ -109,8 +126,57 @@ esac
 echo 780000
 """
 
+# Stands in for pgrep. Runs the real pgrep with the script's exact arguments, then keeps only lines whose PID is in
+# $FAKE_DIR/procs with the start time that PID has now. Exit 0 with the kept lines, 1 when none remain, the real
+# pgrep's own status when it is 2 or more (a failed check stays failed), 3 when this filter cannot do its job.
+FAKE_PGREP = r"""#!/usr/bin/env bash
+echo "$*" >> "$FAKE_DIR/pgrep.calls"
+out=$(pgrep.real "$@"); rc=$?
+[ "$rc" -eq 1 ] && exit 1
+[ "$rc" -eq 0 ] || exit "$rc"
+reg=$FAKE_DIR/procs
+[ -e "$reg" ] || exit 1
+{ [ -f "$reg" ] && [ -r "$reg" ]; } || exit 3
+starttime() {
+  local s f
+  s=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+  s=${s##*) }
+  read -r -a f <<< "$s"
+  [[ ${f[19]} =~ ^[0-9]+$ ]] || return 2
+  echo "${f[19]}"
+}
+kept=""
+while IFS= read -r line; do
+  pid=${line%% *}
+  case $pid in ''|*[!0-9]*) exit 3 ;; esac
+  st=$(starttime "$pid"); s=$?
+  case $s in
+    0) ;;
+    1) continue ;;  # exited since the real pgrep listed it
+    *) exit 3 ;;
+  esac
+  grep -qxF -- "$pid $st" "$reg"; g=$?
+  case $g in
+    0) kept="$kept$line
+" ;;
+    1) ;;
+    *) exit 3 ;;
+  esac
+done <<< "$out"
+[ -n "$kept" ] || exit 1
+printf '%s' "$kept"
+"""
 
-# Every external command the script and the fakes run. iperf3, fping, prom-ro and ssh are deliberately absent.
+# A registered stand-in for an irtt client or server, started by absolute path (never on the script's PATH). It only
+# sleeps: no traffic.
+FAKE_IRTT = r"""#!/usr/bin/env bash
+""" + REGISTER + r"""while :; do sleep 1; done
+"""
+
+
+# Every external command the script and the fakes run. iperf3, fping, prom-ro, ssh and pgrep are deliberately absent;
+# the real pgrep is linked only as REAL_PGREP, which the fake pgrep calls.
+REAL_PGREP = "pgrep.real"
 HOST_TOOLS = (
     "awk",
     "bash",
@@ -126,7 +192,6 @@ HOST_TOOLS = (
     "mkdir",
     "mktemp",
     "mv",
-    "pgrep",
     "rm",
     "sed",
     "setsid",
@@ -143,12 +208,12 @@ HOST_TOOLS = (
 def host_tools(tmp_path_factory: pytest.TempPathFactory) -> Path:
     tools = tmp_path_factory.mktemp("host-tools")
     missing = []
-    for name in HOST_TOOLS:
+    for link, name in (*((n, n) for n in HOST_TOOLS), (REAL_PGREP, "pgrep")):
         real = shutil.which(name)
         if real is None:
             missing.append(name)
         else:
-            (tools / name).symlink_to(real)
+            (tools / link).symlink_to(real)
     if missing:
         pytest.fail(f"capacity-sweep tests need these tools on PATH: {' '.join(missing)}")
     # fping_stats and breach_check use asort, a GNU awk extension
@@ -175,6 +240,7 @@ def env(tmp_path: Path, host_tools: Path) -> dict[str, str]:
         ("fping", FAKE_FPING),
         ("prom-ro", FAKE_PROM_RO),
         ("ssh", FAKE_SSH),
+        ("pgrep", FAKE_PGREP),
     ):
         path = fake_bin / name
         path.write_text(body, encoding="utf-8")
@@ -259,11 +325,12 @@ def _csv_rows(tmp_path: Path) -> list[str]:
 
 def test_path_reaches_only_the_fakes_and_listed_tools(env: dict[str, str]) -> None:
     fake_bin, tools = env["PATH"].split(":")
-    for name in ("iperf3", "fping", "prom-ro", "ssh"):
+    for name in ("iperf3", "fping", "prom-ro", "ssh", "pgrep"):
         assert shutil.which(name, path=env["PATH"]) == str(Path(fake_bin) / name)
     for name in ("curl", "wget", "nc", "irtt", "flent", "netperf"):
         assert shutil.which(name, path=env["PATH"]) is None
-    assert sorted(p.name for p in Path(tools).iterdir()) == sorted(HOST_TOOLS)
+    assert sorted(p.name for p in Path(tools).iterdir()) == sorted((*HOST_TOOLS, REAL_PGREP))
+    assert Path(tools, REAL_PGREP).resolve().name == "pgrep"
 
 
 PROM_LINE = re.compile(
@@ -404,7 +471,13 @@ def test_idle_gate_blocks_load(
 ) -> None:
     proc = _run(tmp_path, {**env, "FAKE_PROM_MODE": mode})
     assert proc.returncode == rc, _diag(tmp_path, proc)
-    assert f"status={status}" in _result(tmp_path)
+    result = _result(tmp_path)
+    assert f"status={status}" in result
+    # the run reached the idle gate: it queried Prometheus, and a skip is the idle gate's, not the competing-load one
+    assert (Path(env["FAKE_DIR"]) / "prom.calls").exists()
+    assert "competing-load" not in result
+    if mode == "busy":
+        assert "reason=not-idle:download=55.0Mbit" in result
     assert not _pids(env, "iperf3") and _csv_rows(tmp_path) == []
 
 
@@ -426,14 +499,160 @@ def test_competing_client_load_skips_without_touching_it(
         start_new_session=True,
     )
     try:
-        time.sleep(0.3)
+        _wait_registered(env, other.pid)
         proc = _run(tmp_path, env)
         assert proc.returncode == 75, _diag(tmp_path, proc)
-        assert "competing-load" in _result(tmp_path)
+        assert "reason=competing-load" in _result(tmp_path)
+        # the one competing process found is this test's own client, not anything else on the host
+        assert _competing_pids(proc) == [other.pid]
         assert other.poll() is None
     finally:
         other.kill()
         other.wait()
+
+
+def _competing_pids(proc: subprocess.CompletedProcess) -> list[int]:
+    """PIDs the script logged as competing load (its log line joins `pgrep -a` lines with ';')"""
+    (line,) = [ln for ln in proc.stderr.splitlines() if "competing load tools running: " in ln]
+    entries = [e.strip() for e in line.split("competing load tools running: ", 1)[1].split(";") if e.strip()]
+    return [int(e.split()[0]) for e in entries]
+
+
+def _wait_registered(env: dict[str, str], pid: int, timeout: float = 5.0) -> None:
+    """Wait until a fake has registered PID in $FAKE_DIR/procs (its first action), so a check cannot run before it"""
+    procs = Path(env["FAKE_DIR"]) / "procs"
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if procs.exists() and any(ln.split()[:1] == [str(pid)] for ln in procs.read_text().splitlines()):
+            return
+        time.sleep(0.05)
+    pytest.fail(f"process {pid} did not register in {procs}")
+
+
+def _start_fake_irtt(tmp_path: Path, env: dict[str, str], *args: str) -> subprocess.Popen:
+    """A registered fake irtt, started by absolute path from a directory that is not on the script's PATH"""
+    decoys = tmp_path / "decoys"
+    decoys.mkdir(exist_ok=True)
+    irtt = decoys / "irtt"
+    if not irtt.exists():
+        irtt.write_text(FAKE_IRTT, encoding="utf-8")
+        irtt.chmod(0o755)
+    proc = subprocess.Popen([str(irtt), *args], env=env, start_new_session=True)
+    _wait_registered(env, proc.pid)
+    return proc
+
+
+def _start_unregistered(env: dict[str, str], argv0: str) -> subprocess.Popen:
+    """A process this test's fakes did not start, whose command line reads `argv0 30` (it only sleeps), like a host's
+    own irtt stream"""
+    return subprocess.Popen(
+        ["bash", "-c", 'exec -a "$0" sleep 30', argv0], env=env, start_new_session=True
+    )
+
+
+def _real_pgrep_sees(host_tools_dir: Path, pid: int) -> bool:
+    """Whether the real pgrep, with the script's own pattern, lists PID (proves a filtered-out process did match)"""
+    (pattern,) = re.findall(r"pgrep -a -f -- '([^']+)'", SCRIPT.read_text(encoding="utf-8"))
+    out = subprocess.run(
+        [str(host_tools_dir / REAL_PGREP), "-a", "-f", "--", pattern],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    ).stdout
+    return any(ln.split()[:1] == [str(pid)] for ln in out.splitlines())
+
+
+def _stop(*procs: subprocess.Popen) -> None:
+    for p in procs:
+        p.kill()
+        p.wait()
+
+
+def test_registered_irtt_client_is_competing_load(tmp_path: Path, env: dict[str, str]) -> None:
+    client = _start_fake_irtt(tmp_path, env, "client", "-i", "1s", "-d", "60s", "192.0.2.10")
+    try:
+        proc = _run(tmp_path, env)
+        assert proc.returncode == 75, _diag(tmp_path, proc)
+        assert "reason=competing-load" in _result(tmp_path)
+        assert _competing_pids(proc) == [client.pid]
+        assert client.poll() is None
+        assert not _pids(env, "iperf3")
+    finally:
+        _stop(client)
+
+
+def test_servers_are_not_competing_load(tmp_path: Path, env: dict[str, str]) -> None:
+    """Registered irtt and iperf3 servers match no arm of the pattern: the sweep runs."""
+    irtt_server = _start_fake_irtt(tmp_path, env, "server", "-b", "192.0.2.10")
+    iperf_server = subprocess.Popen(
+        ["iperf3", "-s"], env={**env, "FAKE_IPERF_MODE": "hang"}, start_new_session=True
+    )
+    try:
+        _wait_registered(env, iperf_server.pid)
+        proc = _run(tmp_path, env, rates="400")
+        assert proc.returncode == 0, _diag(tmp_path, proc)
+        assert "status=complete" in _result(tmp_path)
+        assert "competing load tools running" not in proc.stderr
+        # one check before the run, one before the single step
+        assert (Path(env["FAKE_DIR"]) / "pgrep.calls").read_text().count("\n") == 2
+        assert irtt_server.poll() is None and iperf_server.poll() is None
+    finally:
+        _stop(irtt_server, iperf_server)
+
+
+@pytest.mark.parametrize("registration", ["unregistered", "stale"])
+def test_matching_process_of_someone_else_is_not_this_tests_load(
+    tmp_path: Path, env: dict[str, str], host_tools: Path, registration: str
+) -> None:
+    """A matching process the fakes did not start (unregistered), or whose PID is registered with another start time
+    (a reused PID), is filtered out although the real pgrep lists it."""
+    other = _start_unregistered(env, "irtt client -i 1s -d 60s 192.0.2.10")
+    try:
+        deadline = time.monotonic() + 5
+        while not _real_pgrep_sees(host_tools, other.pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert _real_pgrep_sees(host_tools, other.pid)
+        if registration == "stale":
+            with open(Path(env["FAKE_DIR"]) / "procs", "a", encoding="utf-8") as reg:
+                reg.write(f"{other.pid} 1\n")
+        proc = _run(tmp_path, env, rates="400")
+        assert proc.returncode == 0, _diag(tmp_path, proc)
+        assert "status=complete" in _result(tmp_path)
+        assert "competing load tools running" not in proc.stderr
+        assert other.poll() is None
+    finally:
+        _stop(other)
+
+
+def test_failed_process_filter_fails_the_check_closed(
+    tmp_path: Path, env: dict[str, str], host_tools: Path
+) -> None:
+    """When the registry cannot be read while the real pgrep did match, the check fails; it never reads as "none"."""
+    other = _start_unregistered(env, "irtt client -i 1s -d 60s 192.0.2.10")
+    try:
+        deadline = time.monotonic() + 5
+        while not _real_pgrep_sees(host_tools, other.pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert _real_pgrep_sees(host_tools, other.pid)
+        (Path(env["FAKE_DIR"]) / "procs").mkdir()
+        proc = _run(tmp_path, env)
+        assert proc.returncode == 1, _diag(tmp_path, proc)
+        result = _result(tmp_path)
+        assert "status=invalid" in result and "competing-load-check-failed:pgrep-rc-3" in result
+        assert not _pids(env, "iperf3")
+    finally:
+        _stop(other)
+
+
+def test_real_pgrep_error_passes_through_the_fake(env: dict[str, str]) -> None:
+    """A real pgrep error is the fake's own exit (2 or more), never 0 or 1."""
+    fake = Path(env["PATH"].split(":")[0]) / "pgrep"
+    proc = subprocess.run(
+        [str(fake), "-a", "-f", "--", "("], env=env, capture_output=True, text=True, timeout=5, check=False
+    )
+    assert proc.returncode >= 2, (proc.returncode, proc.stdout, proc.stderr)
+    assert proc.stdout == ""
 
 
 @pytest.mark.parametrize(

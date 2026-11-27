@@ -5,9 +5,10 @@ holds only the fakes and links to the real local tools in HOST_TOOLS, resolved f
 deliberately not linked, so a test either supplies the fake or proves what happens without one. The fake flent writes a
 data file built by flent_data() in the shape of flent 2.2.0 rrul output.
 
-Isolation from tests/test_capacity_sweep.py, which may run on another worker and uses the real pgrep: no process
-started here matches the competing-load pattern. The fake flent is configured as `fake-flent`, which the pattern does not
-match, and the fake pgrep carries the pattern in its own command line, which the pattern is written not to match
+Isolation from tests/test_capacity_sweep.py, which may run on another worker and runs the real pgrep behind a filter
+that keeps only its own registered processes; in addition, no process started here matches the competing-load pattern.
+The fake flent is configured as `fake-flent`, which the pattern does not match, and the fake pgrep carries the pattern
+in its own command line, which the pattern is written not to match
 (test_competing_load_pattern_does_not_match_its_own_text). The real pgrep is never run here.
 """
 
