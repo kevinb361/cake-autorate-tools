@@ -22,6 +22,7 @@ import shutil
 import signal
 import subprocess
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -35,14 +36,16 @@ ADVISOR_HEADER = (
 )
 
 # Registers the calling script's process as one of this test's own: "PID STARTTIME" (field 22 of /proc/PID/stat; the
-# fields after the parenthesised command name start at field 3, so it is index 19 there).
+# fields after the parenthesised command name start at field 3, so it is index 19 there). The fake continues only once
+# the line is written: it exits 90 when its start time cannot be read and 91 when the registry cannot be appended.
+# FAKE_REGISTER_PROC (default /proc) lets a test make the stat read fail.
 REGISTER = r"""register() {
   local s f
-  s=$(cat "/proc/$$/stat") || exit 90
+  s=$(cat "${FAKE_REGISTER_PROC:-/proc}/$$/stat") || exit 90
   s=${s##*) }
   read -r -a f <<< "$s"
   [[ ${f[19]} =~ ^[0-9]+$ ]] || exit 90
-  echo "$$ ${f[19]}" >> "$FAKE_DIR/procs"
+  echo "$$ ${f[19]}" >> "$FAKE_DIR/procs" || exit 91
 }
 register
 """
@@ -127,39 +130,43 @@ echo 780000
 """
 
 # Stands in for pgrep. Runs the real pgrep with the script's exact arguments, then keeps only lines whose PID is in
-# $FAKE_DIR/procs with the start time that PID has now. Exit 0 with the kept lines, 1 when none remain, the real
-# pgrep's own status when it is 2 or more (a failed check stays failed), 3 when this filter cannot do its job.
+# $FAKE_DIR/procs with the start time that PID has now. Membership is decided first, so a process this test never
+# registered (a host's own irtt stream, another test's fake) is skipped without reading anything of it. For a
+# registered PID the start time is read from ${FAKE_PGREP_PROC:-/proc}/PID/stat: a PID whose directory is gone has
+# exited and is skipped; any other read or parse failure is a filter failure.
+# Exit 0 with the kept lines, 1 when none remain, the real pgrep's own status when it is 2 or more (a failed check
+# stays failed), 3 when this filter cannot do its job. Nothing here turns a failure into "none".
 FAKE_PGREP = r"""#!/usr/bin/env bash
 echo "$*" >> "$FAKE_DIR/pgrep.calls"
 out=$(pgrep.real "$@"); rc=$?
 [ "$rc" -eq 1 ] && exit 1
 [ "$rc" -eq 0 ] || exit "$rc"
 reg=$FAKE_DIR/procs
-[ -e "$reg" ] || exit 1
+proc=${FAKE_PGREP_PROC:-/proc}
+[ -e "$reg" ] || exit 1  # no fake has registered: nothing listed can be this test's
 { [ -f "$reg" ] && [ -r "$reg" ]; } || exit 3
-starttime() {
-  local s f
-  s=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
-  s=${s##*) }
-  read -r -a f <<< "$s"
-  [[ ${f[19]} =~ ^[0-9]+$ ]] || return 2
-  echo "${f[19]}"
-}
 kept=""
 while IFS= read -r line; do
   pid=${line%% *}
   case $pid in ''|*[!0-9]*) exit 3 ;; esac
-  st=$(starttime "$pid"); s=$?
-  case $s in
+  grep -q -- "^$pid " "$reg"; g=$?
+  case $g in
     0) ;;
-    1) continue ;;  # exited since the real pgrep listed it
+    1) continue ;;  # not registered by this test
     *) exit 3 ;;
   esac
-  grep -qxF -- "$pid $st" "$reg"; g=$?
+  if ! s=$(cat "$proc/$pid/stat"); then
+    [ -e "$proc/$pid" ] && exit 3  # still there but unreadable
+    continue                       # exited since the real pgrep listed it
+  fi
+  s=${s##*) }
+  read -r -a f <<< "$s"
+  [[ ${f[19]} =~ ^[0-9]+$ ]] || exit 3
+  grep -qxF -- "$pid ${f[19]}" "$reg"; g=$?
   case $g in
     0) kept="$kept$line
 " ;;
-    1) ;;
+    1) ;;  # registered PID now has another start time: reused, not this test's
     *) exit 3 ;;
   esac
 done <<< "$out"
@@ -490,25 +497,46 @@ def test_lock_held_skips(tmp_path: Path, env: dict[str, str]) -> None:
     assert not _pids(env, "iperf3")
 
 
+class _Owned:
+    """Processes a test starts. Each is owned from the moment Popen returns, so a later setup failure cannot leak it.
+    cleanup() kills each one's own process group (start_new_session: group id = its PID) and reaps it."""
+
+    def __init__(self) -> None:
+        self.procs: list[subprocess.Popen] = []
+
+    def popen(self, argv: list[str], env: dict[str, str]) -> subprocess.Popen:
+        proc = subprocess.Popen(argv, env=env, start_new_session=True)
+        self.procs.append(proc)
+        return proc
+
+    def cleanup(self) -> None:
+        for proc in self.procs:
+            if proc.returncode is None:  # not reaped yet, so its PID and group id cannot have been reused
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            proc.wait(timeout=10)
+
+
+@pytest.fixture
+def owned() -> Iterator[_Owned]:
+    procs = _Owned()
+    yield procs
+    procs.cleanup()
+
+
 def test_competing_client_load_skips_without_touching_it(
-    tmp_path: Path, env: dict[str, str]
+    tmp_path: Path, env: dict[str, str], owned: _Owned
 ) -> None:
-    other = subprocess.Popen(
-        ["iperf3", "-c", "198.51.100.1", "-t", "60"],
-        env={**env, "FAKE_IPERF_MODE": "hang"},
-        start_new_session=True,
-    )
-    try:
-        _wait_registered(env, other.pid)
-        proc = _run(tmp_path, env)
-        assert proc.returncode == 75, _diag(tmp_path, proc)
-        assert "reason=competing-load" in _result(tmp_path)
-        # the one competing process found is this test's own client, not anything else on the host
-        assert _competing_pids(proc) == [other.pid]
-        assert other.poll() is None
-    finally:
-        other.kill()
-        other.wait()
+    other = owned.popen(["iperf3", "-c", "198.51.100.1", "-t", "60"], {**env, "FAKE_IPERF_MODE": "hang"})
+    _wait_registered(env, other.pid)
+    proc = _run(tmp_path, env)
+    assert proc.returncode == 75, _diag(tmp_path, proc)
+    assert "reason=competing-load" in _result(tmp_path)
+    # the one competing process found is this test's own client, not anything else on the host
+    assert _competing_pids(proc) == [other.pid]
+    assert other.poll() is None
 
 
 def _competing_pids(proc: subprocess.CompletedProcess) -> list[int]:
@@ -529,129 +557,176 @@ def _wait_registered(env: dict[str, str], pid: int, timeout: float = 5.0) -> Non
     pytest.fail(f"process {pid} did not register in {procs}")
 
 
-def _start_fake_irtt(tmp_path: Path, env: dict[str, str], *args: str) -> subprocess.Popen:
-    """A registered fake irtt, started by absolute path from a directory that is not on the script's PATH"""
-    decoys = tmp_path / "decoys"
-    decoys.mkdir(exist_ok=True)
-    irtt = decoys / "irtt"
-    if not irtt.exists():
-        irtt.write_text(FAKE_IRTT, encoding="utf-8")
-        irtt.chmod(0o755)
-    proc = subprocess.Popen([str(irtt), *args], env=env, start_new_session=True)
-    _wait_registered(env, proc.pid)
+def _spawn_registered(owned: _Owned, env: dict[str, str], argv: list[str], timeout: float = 5.0) -> subprocess.Popen:
+    """Start ARGV (owned before anything else can fail) and wait until it has registered itself"""
+    proc = owned.popen(argv, env)
+    _wait_registered(env, proc.pid, timeout)
     return proc
 
 
-def _start_unregistered(env: dict[str, str], argv0: str) -> subprocess.Popen:
+def _fake_irtt(tmp_path: Path) -> Path:
+    """The fake irtt, in a directory that is not on the script's PATH"""
+    irtt = tmp_path / "decoys" / "irtt"
+    if not irtt.exists():
+        irtt.parent.mkdir(exist_ok=True)
+        irtt.write_text(FAKE_IRTT, encoding="utf-8")
+        irtt.chmod(0o755)
+    return irtt
+
+
+def _start_fake_irtt(owned: _Owned, tmp_path: Path, env: dict[str, str], *args: str) -> subprocess.Popen:
+    """A registered fake irtt, started by absolute path"""
+    return _spawn_registered(owned, env, [str(_fake_irtt(tmp_path)), *args])
+
+
+def _start_unregistered(owned: _Owned, env: dict[str, str], argv0: str) -> subprocess.Popen:
     """A process this test's fakes did not start, whose command line reads `argv0 30` (it only sleeps), like a host's
     own irtt stream"""
-    return subprocess.Popen(
-        ["bash", "-c", 'exec -a "$0" sleep 30', argv0], env=env, start_new_session=True
+    return owned.popen(["bash", "-c", 'exec -a "$0" sleep 30', argv0], env)
+
+
+def _real_pgrep(host_tools_dir: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [str(host_tools_dir / REAL_PGREP), *args], capture_output=True, text=True, timeout=5, check=False
     )
 
 
-def _real_pgrep_sees(host_tools_dir: Path, pid: int) -> bool:
-    """Whether the real pgrep, with the script's own pattern, lists PID (proves a filtered-out process did match)"""
+def _wait_real_pgrep_sees(host_tools_dir: Path, pid: int, timeout: float = 5.0) -> None:
+    """Wait until the real pgrep, with the script's own pattern, lists PID (proves a filtered-out process did match).
+    A real pgrep error fails the test instead of reading as "not seen"."""
     (pattern,) = re.findall(r"pgrep -a -f -- '([^']+)'", SCRIPT.read_text(encoding="utf-8"))
-    out = subprocess.run(
-        [str(host_tools_dir / REAL_PGREP), "-a", "-f", "--", pattern],
-        capture_output=True,
-        text=True,
-        timeout=5,
-        check=False,
-    ).stdout
-    return any(ln.split()[:1] == [str(pid)] for ln in out.splitlines())
+    deadline = time.monotonic() + timeout
+    while True:
+        res = _real_pgrep(host_tools_dir, "-a", "-f", "--", pattern)
+        assert res.returncode in (0, 1), (res.returncode, res.stderr)
+        if res.returncode == 0 and any(ln.split()[:1] == [str(pid)] for ln in res.stdout.splitlines()):
+            return
+        if time.monotonic() >= deadline:
+            pytest.fail(f"the real pgrep never listed {pid}")
+        time.sleep(0.05)
 
 
-def _stop(*procs: subprocess.Popen) -> None:
-    for p in procs:
-        p.kill()
-        p.wait()
+def test_registered_irtt_client_is_competing_load(tmp_path: Path, env: dict[str, str], owned: _Owned) -> None:
+    client = _start_fake_irtt(owned, tmp_path, env, "client", "-i", "1s", "-d", "60s", "192.0.2.10")
+    proc = _run(tmp_path, env)
+    assert proc.returncode == 75, _diag(tmp_path, proc)
+    assert "reason=competing-load" in _result(tmp_path)
+    assert _competing_pids(proc) == [client.pid]
+    assert client.poll() is None
+    assert not _pids(env, "iperf3")
 
 
-def test_registered_irtt_client_is_competing_load(tmp_path: Path, env: dict[str, str]) -> None:
-    client = _start_fake_irtt(tmp_path, env, "client", "-i", "1s", "-d", "60s", "192.0.2.10")
-    try:
-        proc = _run(tmp_path, env)
-        assert proc.returncode == 75, _diag(tmp_path, proc)
-        assert "reason=competing-load" in _result(tmp_path)
-        assert _competing_pids(proc) == [client.pid]
-        assert client.poll() is None
-        assert not _pids(env, "iperf3")
-    finally:
-        _stop(client)
-
-
-def test_servers_are_not_competing_load(tmp_path: Path, env: dict[str, str]) -> None:
+def test_servers_are_not_competing_load(tmp_path: Path, env: dict[str, str], owned: _Owned) -> None:
     """Registered irtt and iperf3 servers match no arm of the pattern: the sweep runs."""
-    irtt_server = _start_fake_irtt(tmp_path, env, "server", "-b", "192.0.2.10")
-    iperf_server = subprocess.Popen(
-        ["iperf3", "-s"], env={**env, "FAKE_IPERF_MODE": "hang"}, start_new_session=True
-    )
-    try:
-        _wait_registered(env, iperf_server.pid)
-        proc = _run(tmp_path, env, rates="400")
-        assert proc.returncode == 0, _diag(tmp_path, proc)
-        assert "status=complete" in _result(tmp_path)
-        assert "competing load tools running" not in proc.stderr
-        # one check before the run, one before the single step
-        assert (Path(env["FAKE_DIR"]) / "pgrep.calls").read_text().count("\n") == 2
-        assert irtt_server.poll() is None and iperf_server.poll() is None
-    finally:
-        _stop(irtt_server, iperf_server)
+    irtt_server = _start_fake_irtt(owned, tmp_path, env, "server", "-b", "192.0.2.10")
+    iperf_server = _spawn_registered(owned, {**env, "FAKE_IPERF_MODE": "hang"}, ["iperf3", "-s"])
+    proc = _run(tmp_path, env, rates="400")
+    assert proc.returncode == 0, _diag(tmp_path, proc)
+    assert "status=complete" in _result(tmp_path)
+    assert "competing load tools running" not in proc.stderr
+    # one check before the run, one before the single step
+    assert (Path(env["FAKE_DIR"]) / "pgrep.calls").read_text().count("\n") == 2
+    assert irtt_server.poll() is None and iperf_server.poll() is None
 
 
 @pytest.mark.parametrize("registration", ["unregistered", "stale"])
 def test_matching_process_of_someone_else_is_not_this_tests_load(
-    tmp_path: Path, env: dict[str, str], host_tools: Path, registration: str
+    tmp_path: Path, env: dict[str, str], host_tools: Path, owned: _Owned, registration: str
 ) -> None:
     """A matching process the fakes did not start (unregistered), or whose PID is registered with another start time
     (a reused PID), is filtered out although the real pgrep lists it."""
-    other = _start_unregistered(env, "irtt client -i 1s -d 60s 192.0.2.10")
-    try:
-        deadline = time.monotonic() + 5
-        while not _real_pgrep_sees(host_tools, other.pid) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert _real_pgrep_sees(host_tools, other.pid)
-        if registration == "stale":
-            with open(Path(env["FAKE_DIR"]) / "procs", "a", encoding="utf-8") as reg:
-                reg.write(f"{other.pid} 1\n")
-        proc = _run(tmp_path, env, rates="400")
-        assert proc.returncode == 0, _diag(tmp_path, proc)
-        assert "status=complete" in _result(tmp_path)
-        assert "competing load tools running" not in proc.stderr
-        assert other.poll() is None
-    finally:
-        _stop(other)
+    other = _start_unregistered(owned, env, "irtt client -i 1s -d 60s 192.0.2.10")
+    _wait_real_pgrep_sees(host_tools, other.pid)
+    if registration == "stale":
+        with open(Path(env["FAKE_DIR"]) / "procs", "a", encoding="utf-8") as reg:
+            reg.write(f"{other.pid} 1\n")
+    proc = _run(tmp_path, env, rates="400")
+    assert proc.returncode == 0, _diag(tmp_path, proc)
+    assert "status=complete" in _result(tmp_path)
+    assert "competing load tools running" not in proc.stderr
+    assert other.poll() is None
 
 
-def test_failed_process_filter_fails_the_check_closed(
-    tmp_path: Path, env: dict[str, str], host_tools: Path
+def test_unreadable_registry_fails_the_check_closed(
+    tmp_path: Path, env: dict[str, str], host_tools: Path, owned: _Owned
 ) -> None:
     """When the registry cannot be read while the real pgrep did match, the check fails; it never reads as "none"."""
-    other = _start_unregistered(env, "irtt client -i 1s -d 60s 192.0.2.10")
-    try:
-        deadline = time.monotonic() + 5
-        while not _real_pgrep_sees(host_tools, other.pid) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert _real_pgrep_sees(host_tools, other.pid)
+    other = _start_unregistered(owned, env, "irtt client -i 1s -d 60s 192.0.2.10")
+    _wait_real_pgrep_sees(host_tools, other.pid)
+    (Path(env["FAKE_DIR"]) / "procs").mkdir()
+    proc = _run(tmp_path, env)
+    assert proc.returncode == 1, _diag(tmp_path, proc)
+    result = _result(tmp_path)
+    assert "status=invalid" in result and "competing-load-check-failed:pgrep-rc-3" in result
+    assert not _pids(env, "iperf3")
+
+
+def test_unreadable_start_time_of_registered_match_fails_the_check_closed(
+    tmp_path: Path, env: dict[str, str], owned: _Owned
+) -> None:
+    """A registered, still-running match whose stat cannot be read is a failed check, not an exited process."""
+    client = _start_fake_irtt(owned, tmp_path, env, "client", "-i", "1s", "-d", "60s", "192.0.2.10")
+    proc_root = tmp_path / "pgrep-proc"
+    (proc_root / str(client.pid) / "stat").mkdir(parents=True)  # the PID is there; reading its stat fails
+    proc = _run(tmp_path, {**env, "FAKE_PGREP_PROC": str(proc_root)})
+    assert proc.returncode == 1, _diag(tmp_path, proc)
+    result = _result(tmp_path)
+    assert "status=invalid" in result and "competing-load-check-failed:pgrep-rc-3" in result
+    assert client.poll() is None
+    assert not _pids(env, "iperf3")
+
+
+def test_registered_match_that_has_exited_is_not_competing_load(
+    tmp_path: Path, env: dict[str, str], owned: _Owned
+) -> None:
+    """A registered PID whose /proc entry is gone by the time the filter reads it is skipped as exited."""
+    client = _start_fake_irtt(owned, tmp_path, env, "client", "-i", "1s", "-d", "60s", "192.0.2.10")
+    proc_root = tmp_path / "pgrep-proc"
+    proc_root.mkdir()  # no entry for the PID: it reads as exited
+    proc = _run(tmp_path, {**env, "FAKE_PGREP_PROC": str(proc_root)}, rates="400")
+    assert proc.returncode == 0, _diag(tmp_path, proc)
+    assert "status=complete" in _result(tmp_path)
+    assert "competing load tools running" not in proc.stderr
+    assert client.poll() is None  # skipped by the filter's exited branch, not because it really stopped
+
+
+@pytest.mark.parametrize(("failure", "rc"), [("stat", 90), ("append", 91)])
+def test_failed_registration_stops_the_fake(
+    tmp_path: Path, env: dict[str, str], owned: _Owned, failure: str, rc: int
+) -> None:
+    """A fake that cannot register exits at once with its own status; it never keeps running unregistered."""
+    run_env = dict(env)
+    if failure == "stat":
+        run_env["FAKE_REGISTER_PROC"] = str(tmp_path / "no-proc")
+    else:
         (Path(env["FAKE_DIR"]) / "procs").mkdir()
-        proc = _run(tmp_path, env)
-        assert proc.returncode == 1, _diag(tmp_path, proc)
-        result = _result(tmp_path)
-        assert "status=invalid" in result and "competing-load-check-failed:pgrep-rc-3" in result
-        assert not _pids(env, "iperf3")
-    finally:
-        _stop(other)
+    fake = owned.popen([str(_fake_irtt(tmp_path)), "client", "-d", "60s", "192.0.2.10"], run_env)
+    assert fake.wait(timeout=10) == rc
+    procs = Path(env["FAKE_DIR"]) / "procs"
+    assert not procs.is_file() or str(fake.pid) not in procs.read_text().split()
 
 
-def test_real_pgrep_error_passes_through_the_fake(env: dict[str, str]) -> None:
-    """A real pgrep error is the fake's own exit (2 or more), never 0 or 1."""
+def test_setup_failures_leave_no_fake_running(tmp_path: Path, env: dict[str, str], owned: _Owned) -> None:
+    """A process whose registration wait fails, and a later failed start, still leave every started process owned;
+    cleanup kills and reaps them."""
+    with pytest.raises(pytest.fail.Exception):
+        _spawn_registered(owned, env, ["bash", "-c", "exec sleep 30"], timeout=0.5)  # never registers
+    (silent,) = owned.procs
+    with pytest.raises(FileNotFoundError):
+        owned.popen([str(tmp_path / "no-such-tool")], env)
+    assert owned.procs == [silent] and silent.poll() is None
+    owned.cleanup()
+    assert silent.returncode == -signal.SIGKILL
+
+
+def test_real_pgrep_error_passes_through_the_fake(env: dict[str, str], host_tools: Path) -> None:
+    """A real pgrep error is the fake's own exit, unchanged, with no output."""
+    args = ("-a", "-f", "--", "(")  # not a valid extended regex
+    real = _real_pgrep(host_tools, *args)
+    assert real.returncode >= 2, (real.returncode, real.stderr)
     fake = Path(env["PATH"].split(":")[0]) / "pgrep"
-    proc = subprocess.run(
-        [str(fake), "-a", "-f", "--", "("], env=env, capture_output=True, text=True, timeout=5, check=False
-    )
-    assert proc.returncode >= 2, (proc.returncode, proc.stdout, proc.stderr)
+    proc = subprocess.run([str(fake), *args], env=env, capture_output=True, text=True, timeout=5, check=False)
+    assert proc.returncode == real.returncode, (proc.returncode, real.returncode, proc.stderr)
     assert proc.stdout == ""
 
 
