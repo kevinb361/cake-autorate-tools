@@ -2,7 +2,8 @@
 
 PYTHON ?= python3
 SHELL_SCRIPTS := scripts/rrul-slot.sh scripts/capacity-sweep.sh scripts/silicom-bypass \
-	scripts/wanctl-bpctl-watchdog-petter scripts/wanctl-bpctl-watchdog-bypass deploy/systemd/wanctl-bpctl-init
+	scripts/wanctl-bpctl-watchdog-petter scripts/wanctl-bpctl-watchdog-bypass deploy/systemd/wanctl-bpctl-init \
+	advise/autorate-advise
 PY_SCRIPTS := deploy/scripts/cake-autorate-state-bridge deploy/scripts/cake-metrics-exporter \
 	scripts/rrul_shadow_analyzer.py scripts/cake-autorate-bb-count.py
 

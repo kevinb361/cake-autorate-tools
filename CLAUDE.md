@@ -39,5 +39,7 @@ the result. `rrul-slot` tests pin `--mode single`; sweep mode has its own tests.
   env files.
 - `scripts/`: `rrul-slot.sh`, `rrul_shadow_analyzer.py`, `capacity-sweep.sh`, `cake-autorate-bb-count.py` and the
   Silicom bypass scripts.
+- `advise/`: `autorate-advise`, one POSIX `sh` + `awk` script (BusyBox-compatible, no Python, no network) and its
+  README. Its tests run each case under dash + gawk, dash + mawk and busybox sh + awk where available.
 - `docs/`: per-tool docs and `PROVENANCE.md`. `tests/`: pytest.
 - Python 3.11+, standard library only for the tools; ruff line length 120.
