@@ -25,7 +25,7 @@ Grafana dashboard, RRUL and capacity measurement tools, and Silicom bypass-NIC t
 - `make lint`: `ruff check` and `shellcheck --severity=error` on the scripts.
 - `make test`: `python3 -m pytest tests/ -q`, in parallel with `-n auto --dist=loadfile` when pytest-xdist is
   installed.
-- `make ci`: lint, then test.
+- `make ci`: lint, then test. GitHub Actions (`.github/workflows/ci.yml`) runs it on Python 3.11 and 3.12.
 
 The tests are synthetic. `iperf3`, `fping`, `ssh`, `flent` and the Prometheus query command are fakes on a private
 `PATH`; no network traffic is generated and no service is touched. The competing-load checks run the real `pgrep`
