@@ -81,8 +81,10 @@ def _sweep(day: date, p99s: dict[str, float], hhmm: str = "21:05", **kw) -> list
     ]
 
 
-def _write(data: Path, rows: list[str], v1: list[str] | None = None) -> None:
+def _write(data: Path, rows: list[str], v1: list[str] | None = None, wan: str | None = "wan1") -> None:
     data.mkdir(parents=True, exist_ok=True)
+    if wan is not None:
+        (data / "wan").write_text(wan + "\n", encoding="utf-8")
     (data / "rrul-v2.csv").write_text("\n".join([V2_HEADER, *rows]) + "\n", encoding="utf-8")
     if v1 is not None:
         (data / "rrul.csv").write_text("\n".join([V1_HEADER, *v1]) + "\n", encoding="utf-8")
@@ -302,6 +304,9 @@ def test_unreadable_input_fails_without_output(
         ["--cap-min", "300"],
         ["--cap-max", "800"],
         ["--window-days", "0"],
+        ["--wan", 'wan1"}'],
+        ["--wan", ""],
+        ["--wan", "a" * 33],
     ],
 )
 def test_invalid_settings_are_rejected(tmp_path: Path, args: list[str]) -> None:
@@ -330,6 +335,7 @@ def test_passive_evidence_is_summarized_per_hour(
     prom.chmod(0o755)
     _write(tmp_path / "data", [])
     monkeypatch.setenv("PATH", f"{prom.parent}:/usr/bin:/bin")
+    monkeypatch.delenv("RRUL_SLOT_WAN", raising=False)
     args = ["--data-dir", str(tmp_path / "data"), "--date", DAY.isoformat(), "--passive-days", "2"]
     assert ana.main([*args, "--prom-cmd", "fake-prom"]) == 0
     report = json.loads(
@@ -342,6 +348,8 @@ def test_passive_evidence_is_summarized_per_hour(
     )
     calls = (prom.parent / "calls").read_text().splitlines()
     assert calls and all(c.startswith("range ") for c in calls)
+    # Every query names the data dir's recorded WAN.
+    assert all('wan="wan1"' in c for c in calls) and report["wan"] == "wan1"
 
     monkeypatch.setenv("FAKE_PROM_FAIL", "1")
     assert ana.main([*args, "--prom-cmd", "fake-prom"]) == 0
@@ -357,3 +365,67 @@ def test_passive_evidence_is_summarized_per_hour(
         (tmp_path / "data" / "shadow" / f"shadow-{DAY.isoformat()}.json").read_text()
     )
     assert report["passive_status"] == "unavailable: no-such-prom not found"
+
+
+def _install_fake_prom(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    prom = tmp_path / "bin" / "fake-prom"
+    prom.parent.mkdir()
+    prom.write_text(FAKE_PROM, encoding="utf-8")
+    prom.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{prom.parent}:/usr/bin:/bin")
+    return prom.parent / "calls"
+
+
+def test_recorded_wan_drives_queries_and_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _install_fake_prom(tmp_path, monkeypatch)
+    monkeypatch.setenv("RRUL_SLOT_WAN", "")  # empty counts as unset, as in rrul-slot
+    _write(tmp_path / "data", [], wan="cable_1")
+    args = ["--data-dir", str(tmp_path / "data"), "--date", DAY.isoformat(), "--passive-days", "2"]
+    assert ana.main([*args, "--prom-cmd", "fake-prom"]) == 0
+    lines = calls.read_text().splitlines()
+    assert lines and all('wan="cable_1"' in c for c in lines)
+    shadow = tmp_path / "data" / "shadow"
+    assert json.loads((shadow / f"shadow-{DAY.isoformat()}.json").read_text())["wan"] == "cable_1"
+    assert "cable_1" in (shadow / f"shadow-{DAY.isoformat()}.md").read_text().splitlines()[0]
+    # An explicit label that matches the record is accepted.
+    assert ana.main([*args, "--prom-cmd", "fake-prom", "--wan", "cable_1"]) == 0
+
+
+@pytest.mark.parametrize("how", ["option", "env"])
+def test_wan_other_than_the_recorded_one_is_rejected_before_analysis(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    calls = _install_fake_prom(tmp_path, monkeypatch)
+    _write(tmp_path / "data", [], wan="wan1")
+    args = ["--data-dir", str(tmp_path / "data"), "--date", DAY.isoformat(), "--prom-cmd", "fake-prom"]
+    if how == "option":
+        args += ["--wan", "wan2"]
+    else:
+        monkeypatch.setenv("RRUL_SLOT_WAN", "wan2")
+    with pytest.raises(SystemExit) as exc:
+        ana.main(args)
+    assert exc.value.code == 2
+    assert not calls.exists() and not (tmp_path / "data" / "shadow").exists()
+
+
+def test_rows_without_a_recorded_wan_are_refused(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    v1 = ["rrul-v1,auto,breach-stop,sustained-breach,1792595182,2026-10-21,10:06,CDT,Wed,,,,,,,,,,,,780000,auto-x"]
+    _write(tmp_path / "data", [], v1=v1, wan=None)
+    assert ana.main(["--data-dir", str(tmp_path / "data"), "--no-passive"]) == 2
+    assert "no recorded WAN" in capsys.readouterr().err
+    assert not (tmp_path / "data" / "shadow").exists()
+
+
+def test_empty_data_dir_without_record_uses_the_default_wan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("RRUL_SLOT_WAN", raising=False)
+    _write(tmp_path / "data", [], wan=None)
+    assert _report(tmp_path)["wan"] == "wan1"
+
+
+@pytest.mark.parametrize("content", [b"wan1|wan2\n", b"", b"x" * 80])
+def test_bad_wan_record_is_rejected(tmp_path: Path, content: bytes) -> None:
+    _write(tmp_path / "data", [], wan=None)
+    (tmp_path / "data" / "wan").write_bytes(content)
+    with pytest.raises(SystemExit) as exc:
+        ana.main(["--data-dir", str(tmp_path / "data"), "--no-passive"])
+    assert exc.value.code == 2

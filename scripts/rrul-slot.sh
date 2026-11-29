@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# rrul-slot.sh — 60 s flent RRUL measurements of the Spectrum link per time slot
+# rrul-slot.sh — 60 s flent RRUL measurements of one shaped WAN link per time slot
 #
 # Runs flent's rrul test (4 download + 4 upload TCP flows with DSCP markings, plus ICMP and UDP pings) against the
 # endpoint and appends one row per run to rrul-v2.csv: achieved download/upload, ICMP latency median/p99 and loss during
@@ -40,7 +40,13 @@
 #   .data.result JSON), RRUL_SLOT_FLENT_CMD (flent executable, default flent), RRUL_SLOT_SWEEP_SLOTS (Central HH:MM
 #   start times that sweep in auto mode, default "19:35 21:05 22:35"; empty: never), RRUL_SLOT_SWEEP_CAPS (caps besides
 #   the control, Mbit 450-900, default "620 480"), RRUL_SLOT_SWEEP_CONTROL (control cap, default 780),
-#   RRUL_SLOT_SWEEP_CAP_CMD (command run on the shaper, default /usr/local/sbin/wanctl-sweep-cap).
+#   RRUL_SLOT_SWEEP_CAP_CMD (command run on the shaper, default /usr/local/sbin/wanctl-sweep-cap),
+#   RRUL_SLOT_WAN (the exporter's wan label of the link under test, default wan1),
+#   RRUL_SLOT_OTHER_WANS (space-separated wan labels of other shaped links; the path check requires that their
+#   download bytes do not rise with the test's load; empty, the default, skips that half of the check),
+#   RRUL_SLOT_SHAPER_CONFIG (cake-autorate config read over --shaper-ssh, default
+#   /etc/cake-autorate/config.<RRUL_SLOT_WAN>.sh).
+# WAN labels: 1-32 characters from A-Z a-z 0-9 _ -.
 #
 # Exit status:
 #   0  measurement complete (every row written with status=complete)
@@ -57,7 +63,7 @@
 set -uo pipefail
 
 CONFIG_KEYS="HOST IDLE_MS DATA_DIR SHAPER_SSH UNSUITABLE_HOSTS PROM_CMD FLENT_CMD SWEEP_SLOTS SWEEP_CAPS SWEEP_CONTROL
-SWEEP_CAP_CMD"
+SWEEP_CAP_CMD WAN OTHER_WANS SHAPER_CONFIG"
 CONFIG_KEYS=${CONFIG_KEYS//$'\n'/ }
 
 die_usage() {
@@ -96,6 +102,9 @@ DATA=${RRUL_SLOT_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/wanctl-rrul}
 SHAPER_SSH=${RRUL_SLOT_SHAPER_SSH:-}
 UNSUITABLE_HOSTS=${RRUL_SLOT_UNSUITABLE_HOSTS:-}
 PROM_CMD=${RRUL_SLOT_PROM_CMD:-prom-ro}
+WAN=${RRUL_SLOT_WAN:-wan1}
+OTHER_WANS=${RRUL_SLOT_OTHER_WANS:-}
+SHAPER_CONFIG=${RRUL_SLOT_SHAPER_CONFIG:-/etc/cake-autorate/config.$WAN.sh}
 FLENT_CMD=${RRUL_SLOT_FLENT_CMD:-flent}
 SWEEP_SLOTS=${RRUL_SLOT_SWEEP_SLOTS-19:35 21:05 22:35}
 SWEEP_CAPS=${RRUL_SLOT_SWEEP_CAPS-620 480}
@@ -105,7 +114,7 @@ SWEEP_CAP_CMD=${RRUL_SLOT_SWEEP_CAP_CMD:-/usr/local/sbin/wanctl-sweep-cap}
 TEST=rrul
 LENGTH=60              # flent -l: load seconds; flent adds about 5 s of pings before and after
 FLENT_WALL=$((LENGTH + 40))
-IDLE_DL_MBIT=20        # idle gate: Spectrum DL and UL below these for the last 2 minutes
+IDLE_DL_MBIT=20        # idle gate: download and upload of the WAN under test below these for the last 2 minutes
 IDLE_UL_MBIT=3
 BREACH_LOSS_PCT=30     # sustained breach: 3 consecutive checks of the last 10 pings with loss >= 30% or median > idle + BREACH_MS
 BREACH_MS=250
@@ -180,6 +189,21 @@ uint_in "$IDLE_MS" 1 500 || die_usage "--idle-ms must be 1-500"
   || die_usage "RRUL_SLOT_PROM_CMD '$PROM_CMD' is not an executable command"
 [[ $FLENT_CMD =~ ^[A-Za-z0-9._/-]{1,255}$ ]] && command -v "$FLENT_CMD" >/dev/null \
   || die_usage "RRUL_SLOT_FLENT_CMD '$FLENT_CMD' is not an executable command"
+# WAN labels are put into PromQL and the shaper config path into a remote command: allow only plain characters.
+WAN_RE='^[A-Za-z0-9_-]{1,32}$'
+[[ $WAN =~ $WAN_RE ]] || die_usage "RRUL_SLOT_WAN '$WAN' must be 1-32 characters from A-Z a-z 0-9 _ -"
+OTHER_RE=""
+# Split on whitespace without pathname expansion: an unquoted $OTHER_WANS would glob against the working directory.
+others=()
+read -r -d '' -a others <<< "$OTHER_WANS" || :
+(( ${#others[@]} <= 8 )) || die_usage "RRUL_SLOT_OTHER_WANS: at most 8 labels"
+for w in "${others[@]}"; do
+  [[ $w =~ $WAN_RE ]] || die_usage "RRUL_SLOT_OTHER_WANS entry '$w' must be 1-32 characters from A-Z a-z 0-9 _ -"
+  [[ $w != "$WAN" ]] || die_usage "RRUL_SLOT_OTHER_WANS must not contain RRUL_SLOT_WAN '$WAN'"
+  OTHER_RE=${OTHER_RE:+$OTHER_RE|}$w
+done
+[[ $SHAPER_CONFIG =~ ^/[A-Za-z0-9._/-]{1,255}$ && $SHAPER_CONFIG != *..* ]] \
+  || die_usage "RRUL_SLOT_SHAPER_CONFIG must be an absolute path of plain characters"
 for v in LEAD PROM_LAG; do
   uint_in "${!v}" 0 60 || die_usage "RRUL_SLOT_${v}_SEC must be 0-60"
 done
@@ -273,6 +297,20 @@ exec 9>>"$DATA/.lock" || exit 1
 if ! flock -n 9; then
   echo "rrul-slot: another run holds $DATA/.lock; skipped" >&2
   exit 75
+fi
+# A data dir belongs to one WAN, recorded in $DATA/wan: its rows, and the analyzer's passive queries over them, must
+# describe the same link. A dir with rows but no record is refused until the operator records which WAN they measured.
+if [[ -e $DATA/wan ]]; then
+  owner=$(head -c 64 -- "$DATA/wan") || exit 1
+  [[ $owner =~ $WAN_RE ]] || die_usage "$DATA/wan does not hold a WAN label"
+  [[ $owner == "$WAN" ]] \
+    || die_usage "data dir $DATA belongs to WAN '$owner', not RRUL_SLOT_WAN '$WAN': use a separate --data-dir per WAN"
+else
+  for f in rrul.csv rrul-v2.csv; do
+    [[ ! -s $DATA/$f ]] || die_usage "data dir $DATA has rows but no recorded WAN; record the WAN they measured with:" \
+      "printf '%s\n' <label> > $DATA/wan"
+  done
+  printf '%s\n' "$WAN" > "$DATA/wan" || exit 1
 fi
 CSV=$DATA/$CSV_NAME
 RUN_ID=$LABEL-$(date -u -d @"$START" +%Y%m%dT%H%M%SZ)
@@ -542,7 +580,7 @@ idle_gate() {
   now=$(date -u +%s)
   for d in download upload; do
     lim=$IDLE_DL_MBIT; [[ $d == upload ]] && lim=$IDLE_UL_MBIT
-    mm=$(prom_range_minmax "sum(rate(cake_tin_sent_bytes_total{wan=\"spectrum\",direction=\"$d\"}[1m]))*8/1e6" \
+    mm=$(prom_range_minmax "sum(rate(cake_tin_sent_bytes_total{wan=\"$WAN\",direction=\"$d\"}[1m]))*8/1e6" \
          $((now - 120)) "$now" 15) || finish invalid 1 "telemetry-missing:idle-gate-$d"
     log "idle gate $d: max ${mm#* } Mbit over 2 min (limit $lim)"
     lt "${mm#* }" "$lim" || finish skipped 75 "not-idle:$d=${mm#* }Mbit"
@@ -670,36 +708,41 @@ ctx() {
 # validate_cap I: read the Prometheus telemetry of measured row I and settle its status. Never exits the run.
 declare -A M_VALUES=()
 validate_cap() {
-  local i=$1 s_dl s_ul s_med s_p99 s_loss s_sent s_lost ws we dlbytes age shd shu win spec att why=""
+  local i=$1 s_dl s_ul s_med s_p99 s_loss s_sent s_lost ws we dlbytes age shd shu win wanb other="" why=""
   local L N D hh
   read -r s_dl s_ul s_med s_p99 s_loss s_sent s_lost ws we dlbytes <<< "${C_STATS[$i]}"
   # Prometheus scrapes every 15 s: wait until the window's samples exist.
   while (( $(date -u +%s) < we + PROM_LAG )); do nap 1; done
+  D="wan=\"$WAN\",direction=\"download\""
   # The gauges below stay visible for Prometheus' 5 min lookback after the exporter stops, so require a fresh sample.
-  if ! age=$(prom_scalar 'time() - max(timestamp(cake_shaped_rate_bps{wan="spectrum",direction="download"}))' "$we"); then
+  if ! age=$(prom_scalar "time() - max(timestamp(cake_shaped_rate_bps{$D}))" "$we"); then
     why=telemetry-missing:shaper-freshness
   elif ! lt "$age" 30; then
     why=telemetry-stale:shaper-exporter-${age%.*}s
-  elif ! shd=$(prom_range_minmax 'cake_shaped_rate_bps{wan="spectrum",direction="download"}/1e6' "$ws" "$we" 5); then
+  elif ! shd=$(prom_range_minmax "cake_shaped_rate_bps{$D}/1e6" "$ws" "$we" 5); then
     why=telemetry-missing:shaped-dl
-  elif ! shu=$(prom_range_minmax 'cake_shaped_rate_bps{wan="spectrum",direction="upload"}/1e6' "$ws" "$we" 5); then
+  elif ! shu=$(prom_range_minmax "cake_shaped_rate_bps{wan=\"$WAN\",direction=\"upload\"}/1e6" "$ws" "$we" 5); then
     why=telemetry-missing:shaped-ul
   fi
-  # Path check: the Spectrum CAKE download byte delta must carry the flent download bytes; ATT must not.
+  # Path check: the tested WAN's CAKE download bytes must carry the flent download bytes; the other WANs' must not
+  # rise with them.
   win=$((we - ws + 15))
-  D='wan="spectrum",direction="download"'
   if [[ -z $why ]]; then
-    if ! spec=$(prom_scalar "sum(increase(cake_tin_sent_bytes_total{$D}[${win}s]))" "$((we + 5))"); then
-      why=telemetry-missing:spectrum-bytes
-    elif ! att=$(prom_scalar "sum(increase(cake_tin_sent_bytes_total{wan=\"att\",direction=\"download\"}[${win}s]))" \
-                 "$((we + 5))"); then
-      why=telemetry-missing:att-bytes
+    if ! wanb=$(prom_scalar "sum(increase(cake_tin_sent_bytes_total{$D}[${win}s]))" "$((we + 5))"); then
+      why=telemetry-missing:wan-bytes
+    elif [[ -n $OTHER_RE ]] && ! other=$(prom_scalar \
+           "sum(increase(cake_tin_sent_bytes_total{wan=~\"$OTHER_RE\",direction=\"download\"}[${win}s]))" "$((we + 5))"); then
+      why=telemetry-missing:other-wan-bytes
     else
-      log "path ($i): flent download ${dlbytes} B, spectrum CAKE +${spec%.*} B, att CAKE +${att%.*} B"
-      if lt "$spec" "$(( dlbytes * 8 / 10 ))"; then
-        why=path-check:spectrum-delta-below-goodput
-      elif lt "$(( dlbytes / 5 ))" "$att"; then
-        why=path-check:att-rise
+      if [[ -n $OTHER_RE ]]; then
+        log "path ($i): flent download ${dlbytes} B, $WAN CAKE +${wanb%.*} B, other WANs CAKE +${other%.*} B"
+      else
+        log "path ($i): flent download ${dlbytes} B, $WAN CAKE +${wanb%.*} B (no other WANs configured)"
+      fi
+      if lt "$wanb" "$(( dlbytes * 8 / 10 ))"; then
+        why=path-check:wan-delta-below-goodput
+      elif [[ -n $other ]] && lt "$(( dlbytes / 5 ))" "$other"; then
+        why=path-check:other-wan-rise
       fi
     fi
   fi
@@ -708,18 +751,18 @@ validate_cap() {
     log "row $i (${CAPS[i - 1]}): invalid ($why)"
     return 0
   fi
-  # Context for the load window [ws, we] and the PRE_SEC before it. household = Spectrum CAKE download bytes not
+  # Context for the load window [ws, we] and the PRE_SEC before it. household = the tested WAN's CAKE download bytes not
   # carried by flent over the same window, as a rate.
   L=$((we - ws)); N="${PRE_SEC}s"
-  hh=$(awk -v s="$spec" -v f="$dlbytes" -v w="$win" 'BEGIN { h = (s - f) * 8 / w / 1e6; if (h < 0) h = 0; printf "%.1f", h }')
+  hh=$(awk -v s="$wanb" -v f="$dlbytes" -v w="$win" 'BEGIN { h = (s - f) * 8 / w / 1e6; if (h < 0) h = 0; printf "%.1f", h }')
   # column name and query, in CSV order after household_dl_mbit; each evaluated at the end of its window
   local -a names=(pre_dl rtt_avg rtt_max pre_rtt_avg pre_rtt_max nongreen pre_nongreen drops pre_drops peak pre_peak)
   local -a exprs=(
     "sum(increase(cake_tin_sent_bytes_total{$D}[$N]))*8/$PRE_SEC/1e6"
-    "avg_over_time(cake_rtt_delta_ms{wan=\"spectrum\"}[${L}s])"
-    "max_over_time(cake_rtt_delta_ms{wan=\"spectrum\"}[${L}s])"
-    "avg_over_time(cake_rtt_delta_ms{wan=\"spectrum\"}[$N])"
-    "max_over_time(cake_rtt_delta_ms{wan=\"spectrum\"}[$N])"
+    "avg_over_time(cake_rtt_delta_ms{wan=\"$WAN\"}[${L}s])"
+    "max_over_time(cake_rtt_delta_ms{wan=\"$WAN\"}[${L}s])"
+    "avg_over_time(cake_rtt_delta_ms{wan=\"$WAN\"}[$N])"
+    "max_over_time(cake_rtt_delta_ms{wan=\"$WAN\"}[$N])"
     "avg_over_time((cake_congestion_state{$D} > bool 0)[${L}s:15s])"
     "avg_over_time((cake_congestion_state{$D} > bool 0)[$N:15s])"
     "sum(increase(cake_tin_dropped_packets_total{$D}[${L}s]))"
@@ -810,7 +853,7 @@ idle_gate
 if [[ -n $SHAPER_SSH ]]; then
   # owned and waited on in the background, so the deadline trap can tear it down at once
   start_owned timeout -k 5 15 ssh -o BatchMode=yes "$SHAPER_SSH" \
-    'grep -oP "^max_dl_shaper_rate_kbps=\K[0-9]+" /etc/cake-autorate/config.spectrum.sh' > "$RUN/ssh.out" 2> "$RUN/ssh.err"
+    "grep -oP '^max_dl_shaper_rate_kbps=\\K[0-9]+' '$SHAPER_CONFIG'" > "$RUN/ssh.out" 2> "$RUN/ssh.err"
   wait_owned "$OWNED_PID"; ssh_rc=$?
   cfg=$(head -c 32 "$RUN/ssh.out")
   (( ssh_rc == 0 )) && [[ $cfg =~ ^[0-9]+$ ]] || finish invalid 1 "shaper-max-read-failed:rc=$ssh_rc"

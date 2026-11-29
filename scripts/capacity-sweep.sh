@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 #
-# capacity-sweep.sh — paced download capacity/latency sweep for the Spectrum link
+# capacity-sweep.sh — paced download capacity/latency sweep of one shaped WAN link
 #
 # For each target rate an iperf3 endpoint sends STREAMS paced TCP streams to this host (iperf3 -R) while fping measures
 # RTT every 200 ms. Below the line's usable capacity latency stays flat; above it a queue builds beyond CAKE and RTT/loss
 # rise. One sweep's knee is a time-of-day observation, not the line's fixed capacity: path, endpoint CPU, household
 # traffic and controller cuts all confound it (see docs/CAPACITY_SWEEP.md).
 #
-# Derived from the attended sweep and flent test scripts used for the 2026-10-20 Spectrum measurements. Read-only
+# Derived from the attended sweep and flent test scripts used for earlier cable-link measurements. Read-only
 # towards the network: no controller, shaper or endpoint configuration is changed.
 #
 # Site details (endpoint, data dir, ssh alias) are not part of this repository. They come from command-line options,
@@ -32,7 +32,13 @@
 #                          [CAPACITY_SWEEP_SHAPER_SSH]
 # Config-only keys: CAPACITY_SWEEP_UNSUITABLE_HOSTS (space-separated endpoints refused as capacity endpoints),
 #   CAPACITY_SWEEP_PROM_CMD (read-only Prometheus query command, default prom-ro: "q EXPR TIME" and
-#   "range EXPR START END STEP" print the API's .data.result JSON).
+#   "range EXPR START END STEP" print the API's .data.result JSON),
+#   CAPACITY_SWEEP_WAN (the exporter's wan label of the link under test, default wan1),
+#   CAPACITY_SWEEP_OTHER_WANS (space-separated wan labels of other shaped links; the path check requires that their
+#   download bytes do not rise with the test's load; empty, the default, skips that half of the check),
+#   CAPACITY_SWEEP_SHAPER_CONFIG (cake-autorate config read over --shaper-ssh, default
+#   /etc/cake-autorate/config.<CAPACITY_SWEEP_WAN>.sh).
+# WAN labels: 1-32 characters from A-Z a-z 0-9 _ -.
 #
 # Exit status:
 #   0  sweep completed, or stopped at the knee (valid rows written)
@@ -45,7 +51,7 @@
 
 set -uo pipefail
 
-CONFIG_KEYS="HOST IDLE_MS DATA_DIR TEXTFILE SHAPER_SSH UNSUITABLE_HOSTS PROM_CMD"
+CONFIG_KEYS="HOST IDLE_MS DATA_DIR TEXTFILE SHAPER_SSH UNSUITABLE_HOSTS PROM_CMD WAN OTHER_WANS SHAPER_CONFIG"
 
 die_usage() {
   echo "capacity-sweep: $*" >&2
@@ -85,13 +91,16 @@ TEXTFILE=${CAPACITY_SWEEP_TEXTFILE:-}
 SHAPER_SSH=${CAPACITY_SWEEP_SHAPER_SSH:-}
 UNSUITABLE_HOSTS=${CAPACITY_SWEEP_UNSUITABLE_HOSTS:-}
 PROM_CMD=${CAPACITY_SWEEP_PROM_CMD:-prom-ro}
+WAN=${CAPACITY_SWEEP_WAN:-wan1}
+OTHER_WANS=${CAPACITY_SWEEP_OTHER_WANS:-}
+SHAPER_CONFIG=${CAPACITY_SWEEP_SHAPER_CONFIG:-/etc/cake-autorate/config.$WAN.sh}
 
 STREAMS=8
 MAX_STEPS=12
 MAX_LOAD_SEC=360       # actual load per run, omit periods included
-IDLE_DL_MBIT=20        # idle gate: Spectrum DL and UL below these for the last 2 minutes
+IDLE_DL_MBIT=20        # idle gate: download and upload of the WAN under test below these for the last 2 minutes
 IDLE_UL_MBIT=3
-FLOOR_MBIT=100         # cake-autorate Spectrum DL floor
+FLOOR_MBIT=100         # shaped download at or below this is a safety stop (set it to your cake-autorate DL floor)
 KNEE_LOSS_PCT=20       # knee: a step stops the sweep when its loss > 20% or its median > idle + KNEE_MS
 KNEE_MS=150
 BREACH_LOSS_PCT=30     # sustained breach: 3 consecutive checks of the last 10 pings with loss >= 30% or median > idle + BREACH_MS
@@ -156,6 +165,21 @@ uint_in "$WALL" 10 1800 || die_usage "--wall-sec must be 10-1800"
 [[ -z $SHAPER_SSH || $SHAPER_SSH =~ ^[A-Za-z0-9._@-]{1,64}$ ]] || die_usage "invalid --shaper-ssh"
 [[ $PROM_CMD =~ ^[A-Za-z0-9._/-]{1,255}$ ]] && command -v "$PROM_CMD" >/dev/null \
   || die_usage "CAPACITY_SWEEP_PROM_CMD '$PROM_CMD' is not an executable command"
+# WAN labels are put into PromQL and the shaper config path into a remote command: allow only plain characters.
+WAN_RE='^[A-Za-z0-9_-]{1,32}$'
+[[ $WAN =~ $WAN_RE ]] || die_usage "CAPACITY_SWEEP_WAN '$WAN' must be 1-32 characters from A-Z a-z 0-9 _ -"
+OTHER_RE=""
+# Split on whitespace without pathname expansion: an unquoted $OTHER_WANS would glob against the working directory.
+others=()
+read -r -d '' -a others <<< "$OTHER_WANS" || :
+(( ${#others[@]} <= 8 )) || die_usage "CAPACITY_SWEEP_OTHER_WANS: at most 8 labels"
+for w in "${others[@]}"; do
+  [[ $w =~ $WAN_RE ]] || die_usage "CAPACITY_SWEEP_OTHER_WANS entry '$w' must be 1-32 characters from A-Z a-z 0-9 _ -"
+  [[ $w != "$WAN" ]] || die_usage "CAPACITY_SWEEP_OTHER_WANS must not contain CAPACITY_SWEEP_WAN '$WAN'"
+  OTHER_RE=${OTHER_RE:+$OTHER_RE|}$w
+done
+[[ $SHAPER_CONFIG =~ ^/[A-Za-z0-9._/-]{1,255}$ && $SHAPER_CONFIG != *..* ]] \
+  || die_usage "CAPACITY_SWEEP_SHAPER_CONFIG must be an absolute path of plain characters"
 for v in LEAD OMIT PROM_LAG; do
   uint_in "${!v}" 0 60 || die_usage "CAPACITY_SWEEP_${v}_SEC must be 0-60"
 done
@@ -194,6 +218,18 @@ exec 9>>"$DATA/.lock" || exit 1
 if ! flock -n 9; then
   echo "capacity-sweep: another sweep holds $DATA/.lock; skipped" >&2
   exit 75
+fi
+# A data dir belongs to one WAN, recorded in $DATA/wan, so sweeps of different links never share sweeps.csv. A dir
+# with rows but no record is refused until the operator records which WAN they measured.
+if [[ -e $DATA/wan ]]; then
+  owner=$(head -c 64 -- "$DATA/wan") || exit 1
+  [[ $owner =~ $WAN_RE ]] || die_usage "$DATA/wan does not hold a WAN label"
+  [[ $owner == "$WAN" ]] || die_usage \
+    "data dir $DATA belongs to WAN '$owner', not CAPACITY_SWEEP_WAN '$WAN': use a separate --data-dir per WAN"
+else
+  [[ ! -s $DATA/sweeps.csv ]] || die_usage "data dir $DATA has rows but no recorded WAN; record the WAN they" \
+    "measured with: printf '%s\n' <label> > $DATA/wan"
+  printf '%s\n' "$WAN" > "$DATA/wan" || exit 1
 fi
 CSV=$DATA/sweeps.csv
 RUN=$DATA/runs/$LABEL-$(date -u -d @"$START" +%Y%m%dT%H%M%SZ)
@@ -344,7 +380,7 @@ idle_gate() {
   now=$(date -u +%s)
   for d in download upload; do
     lim=$IDLE_DL_MBIT; [[ $d == upload ]] && lim=$IDLE_UL_MBIT
-    mm=$(prom_range_minmax "sum(rate(cake_tin_sent_bytes_total{wan=\"spectrum\",direction=\"$d\"}[1m]))*8/1e6" \
+    mm=$(prom_range_minmax "sum(rate(cake_tin_sent_bytes_total{wan=\"$WAN\",direction=\"$d\"}[1m]))*8/1e6" \
          $((now - 120)) "$now" 15) || finish invalid 1 "telemetry-missing:idle-gate-$d"
     log "idle gate $d: max ${mm#* } Mbit over 2 min (limit $lim)"
     lt "${mm#* }" "$lim" || finish skipped 75 "not-idle:$d=${mm#* }Mbit"
@@ -418,7 +454,7 @@ breach_check() {
 # --- one step -------------------------------------------------------------------------------------------------------
 
 run_step() { # rate
-  local rate=$1 per pace_arg fp ip rc t0 tl t1 breach=0 stats ach bytes retr sh pd spec att win age
+  local rate=$1 per pace_arg fp ip rc t0 tl t1 breach=0 stats ach bytes retr sh pd wanb other win age
   per=$(( (rate + STREAMS - 1) / STREAMS ))
   if [[ $PACE == fq ]]; then pace_arg=(--fq-rate "${per}M"); else pace_arg=(-b "${per}M"); fi
 
@@ -468,23 +504,28 @@ run_step() { # rate
   # Prometheus scrapes every 15 s: wait until the step's samples exist (this also covers the gap between steps).
   while (( $(date -u +%s) < t1 + PROM_LAG )); do nap 1; done
   # The gauges below stay visible for Prometheus' 5 min lookback after the exporter stops, so require a fresh sample.
-  age=$(prom_scalar 'time() - max(timestamp(cake_shaped_rate_bps{wan="spectrum",direction="download"}))' "$t1") \
+  age=$(prom_scalar "time() - max(timestamp(cake_shaped_rate_bps{wan=\"$WAN\",direction=\"download\"}))" "$t1") \
     || finish invalid 1 "telemetry-missing:shaper-freshness-$rate"
   lt "$age" 30 || finish invalid 1 "telemetry-stale:shaper-exporter-${age%.*}s-$rate"
-  sh=$(prom_range_minmax 'cake_shaped_rate_bps{wan="spectrum",direction="download"}/1e6' $((tl + OMIT)) "$t1" 5) \
+  sh=$(prom_range_minmax "cake_shaped_rate_bps{wan=\"$WAN\",direction=\"download\"}/1e6" $((tl + OMIT)) "$t1" 5) \
     || finish invalid 1 "telemetry-missing:shaped-rate-$rate"
-  pd=$(prom_range_minmax 'max(cake_tin_peak_delay_seconds{wan="spectrum",direction="download"})*1000' $((tl + OMIT)) "$t1" 5) \
+  pd=$(prom_range_minmax "max(cake_tin_peak_delay_seconds{wan=\"$WAN\",direction=\"download\"})*1000" $((tl + OMIT)) "$t1" 5) \
     || finish invalid 1 "telemetry-missing:peak-delay-$rate"
 
-  # Path check: the tested WAN's CAKE download bytes must carry the goodput, and the other WAN's must not rise with it.
+  # Path check: the tested WAN's CAKE download bytes must carry the goodput; the other WANs' must not rise with it.
   win=$((t1 - tl + 15))
-  spec=$(prom_scalar "sum(increase(cake_tin_sent_bytes_total{wan=\"spectrum\",direction=\"download\"}[${win}s]))" "$((t1 + 5))") \
-    || finish invalid 1 "telemetry-missing:spectrum-bytes-$rate"
-  att=$(prom_scalar "sum(increase(cake_tin_sent_bytes_total{wan=\"att\",direction=\"download\"}[${win}s]))" "$((t1 + 5))") \
-    || finish invalid 1 "telemetry-missing:att-bytes-$rate"
-  log "step $rate: iperf ${bytes} B, spectrum CAKE +${spec%.*} B, att CAKE +${att%.*} B"
-  lt "$spec" "$(( bytes * 8 / 10 ))" && finish invalid 1 "path-check:spectrum-delta-below-goodput:$rate"
-  lt "$(( bytes / 5 ))" "$att" && finish invalid 1 "path-check:att-rise:$rate"
+  wanb=$(prom_scalar "sum(increase(cake_tin_sent_bytes_total{wan=\"$WAN\",direction=\"download\"}[${win}s]))" "$((t1 + 5))") \
+    || finish invalid 1 "telemetry-missing:wan-bytes-$rate"
+  other=""
+  if [[ -n $OTHER_RE ]]; then
+    other=$(prom_scalar "sum(increase(cake_tin_sent_bytes_total{wan=~\"$OTHER_RE\",direction=\"download\"}[${win}s]))" "$((t1 + 5))") \
+      || finish invalid 1 "telemetry-missing:other-wan-bytes-$rate"
+    log "step $rate: iperf ${bytes} B, $WAN CAKE +${wanb%.*} B, other WANs CAKE +${other%.*} B"
+  else
+    log "step $rate: iperf ${bytes} B, $WAN CAKE +${wanb%.*} B (no other WANs configured)"
+  fi
+  lt "$wanb" "$(( bytes * 8 / 10 ))" && finish invalid 1 "path-check:wan-delta-below-goodput:$rate"
+  [[ -n $other ]] && lt "$(( bytes / 5 ))" "$other" && finish invalid 1 "path-check:other-wan-rise:$rate"
 
   local shmin=${sh% *} shmax=${sh#* } lt_local dow row
   shmin=$(printf '%.0f' "$shmin"); shmax=$(printf '%.0f' "$shmax")
@@ -524,7 +565,7 @@ MAXCFG=""
 if [[ -n $SHAPER_SSH ]]; then
   # owned and waited on in the background, so the deadline trap can tear it down at once
   start_owned timeout -k 5 15 ssh -o BatchMode=yes "$SHAPER_SSH" \
-    'grep -oP "^max_dl_shaper_rate_kbps=\K[0-9]+" /etc/cake-autorate/config.spectrum.sh' > "$RUN/ssh.out" 2> "$RUN/ssh.err"
+    "grep -oP '^max_dl_shaper_rate_kbps=\\K[0-9]+' '$SHAPER_CONFIG'" > "$RUN/ssh.out" 2> "$RUN/ssh.err"
   ssh_pg=$OWNED_PID
   wait "$ssh_pg"; ssh_rc=$?
   forget_owned "$ssh_pg"

@@ -11,6 +11,7 @@ Type=oneshot
 ExecStart=/usr/bin/python3 %h/.local/bin/wanctl-rrul-analyze
 # prom-ro (the default RRUL_SLOT_PROM_CMD) usually lives in ~/.local/bin, which the user manager's PATH lacks.
 Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# The analyzer queries the WAN recorded in the data dir (<data dir>/wan, written by rrul-slot); no setting needed.
 # 6 passive queries x 2 chunks, each bounded at 60 s, plus the CSV analysis.
 TimeoutStartSec=900
 MemoryMax=512M

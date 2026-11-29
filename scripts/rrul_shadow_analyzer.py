@@ -15,7 +15,7 @@ Inputs (read-only):
 Rule, per hour of day (Central), over sweep rows from the last --window-days days:
 - A row is usable when it is complete, its sweep's restore is ok, and its sweep's pre-window household rate is known
   and at most --max-household-mbit. Other rows are counted and named, never used.
-- The pre-window household rate of a sweep is pre_dl_mbit of its first run (sweep_order 1/N): all Spectrum CAKE
+- The pre-window household rate of a sweep is pre_dl_mbit of its first run (sweep_order 1/N): all the tested WAN's CAKE
   download traffic in the 5 min before the sweep's own load. It can still include an earlier test that ended inside
   those 5 min (the idle gate looks at less than that), which only makes it higher. Later runs' pre windows contain the
   previous held run, so their pre_dl_mbit is not household context. A household change during the sweep is not seen.
@@ -35,6 +35,7 @@ import argparse
 import csv
 import json
 import os
+import re
 import shutil
 import statistics
 import subprocess
@@ -91,17 +92,40 @@ V2_EXTRA = [
 ]
 V2_COLUMNS = V1_COLUMNS + V2_EXTRA
 
-# Passive evidence: 5-minute aggregates of the controller's 15 s metrics.
-W = 'wan="spectrum"'
-D = 'wan="spectrum",direction="download"'
-PASSIVE_QUERIES = {
-    "traffic_mbit": f"sum(rate(cake_tin_sent_bytes_total{{{D}}}[5m]))*8/1e6",
-    "rtt_delta_avg_ms": f"avg_over_time(cake_rtt_delta_ms{{{W}}}[5m])",
-    "rtt_delta_max_ms": f"max_over_time(cake_rtt_delta_ms{{{W}}}[5m])",
-    "rate_min_mbit": f"min_over_time(cake_shaped_rate_bps{{{D}}}[5m])/1e6",
-    "nongreen_frac": f"avg_over_time((cake_congestion_state{{{D}}} > bool 0)[5m:15s])",
-    "peak_delay_ms": f"max(max_over_time(cake_tin_peak_delay_seconds{{{D}}}[5m]))*1000",
-}
+# Passive evidence: 5-minute aggregates of the controller's 15 s metrics for the WAN under test.
+WAN_LABEL_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")
+
+
+def recorded_wan(data_dir: Path) -> str | None:
+    """The WAN label recorded in DATA_DIR/wan, None if there is no record, InputError if it is not a label."""
+    f = data_dir / "wan"
+    try:
+        with f.open("rb") as fh:
+            raw = fh.read(65)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise InputError(f"{f}: {exc.strerror}") from exc
+    label = raw.decode("ascii", "replace").strip()
+    if len(raw) > 64 or WAN_LABEL_RE.fullmatch(label) is None:
+        raise InputError(f"{f} does not hold a WAN label")
+    return label
+
+
+def passive_queries(wan: str) -> dict[str, str]:
+    """The passive-evidence queries for WAN (the exporter's wan label, validated by the caller)."""
+    w = f'wan="{wan}"'
+    d = f'wan="{wan}",direction="download"'
+    return {
+        "traffic_mbit": f"sum(rate(cake_tin_sent_bytes_total{{{d}}}[5m]))*8/1e6",
+        "rtt_delta_avg_ms": f"avg_over_time(cake_rtt_delta_ms{{{w}}}[5m])",
+        "rtt_delta_max_ms": f"max_over_time(cake_rtt_delta_ms{{{w}}}[5m])",
+        "rate_min_mbit": f"min_over_time(cake_shaped_rate_bps{{{d}}}[5m])/1e6",
+        "nongreen_frac": f"avg_over_time((cake_congestion_state{{{d}}} > bool 0)[5m:15s])",
+        "peak_delay_ms": f"max(max_over_time(cake_tin_peak_delay_seconds{{{d}}}[5m]))*1000",
+    }
+
+
 PASSIVE_STEP = 300
 PASSIVE_CHUNK = 14 * 86400
 PROM_TIMEOUT = 60
@@ -322,11 +346,11 @@ def analyze_hour(
     return res
 
 
-def passive_evidence(prom_cmd: str, end: int, days: int) -> tuple[dict[int, dict], str]:
-    """Per-hour p50/p95 of PASSIVE_QUERIES over the last DAYS days, or ({}, reason) if unavailable."""
+def passive_evidence(prom_cmd: str, end: int, days: int, wan: str = "wan1") -> tuple[dict[int, dict], str]:
+    """Per-hour p50/p95 of passive_queries(WAN) over the last DAYS days, or ({}, reason) if unavailable."""
     start = end - days * 86400
     by_hour: dict[int, dict[str, list[float]]] = {}
-    for name, expr in PASSIVE_QUERIES.items():
+    for name, expr in passive_queries(wan).items():
         s = start
         while s < end:
             e = min(end, s + PASSIVE_CHUNK)
@@ -380,7 +404,7 @@ def analyze(rows: list[Row], s: Settings, day: date, passive: dict[int, dict]) -
 def render_markdown(report: dict) -> str:
     s = report["settings"]
     lines = [
-        f"# Shadow cap recommendation — {report['date']} (Central)",
+        f"# Shadow cap recommendation — {report['wan']}, {report['date']} (Central)",
         "",
         "**SHADOW ONLY.** Descriptive output; nothing reads this file and no ceiling, controller or shaper setting "
         "was changed.",
@@ -464,9 +488,26 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="highest pre-sweep household rate (first run's pre_dl_mbit) of a usable sweep",
     )
     p.add_argument("--prom-cmd", default=os.environ.get("RRUL_SLOT_PROM_CMD", "prom-ro"))
+    p.add_argument(
+        "--wan",
+        default=None,
+        help="the exporter's wan label of the link under test (default: the data dir's recorded WAN, else "
+        "$RRUL_SLOT_WAN, else wan1); must match the data dir's record",
+    )
     p.add_argument("--passive-days", type=int, default=28)
     p.add_argument("--no-passive", action="store_true", help="skip the Prometheus passive evidence")
     a = p.parse_args(argv)
+    # The data dir's rows belong to the WAN recorded in <data dir>/wan (written by rrul-slot); passive queries must use
+    # the same label. An empty RRUL_SLOT_WAN counts as unset, as in rrul-slot.
+    try:
+        a.recorded_wan = recorded_wan(a.data_dir)
+    except InputError as exc:
+        p.error(str(exc))
+    if a.wan is None:
+        a.wan = os.environ.get("RRUL_SLOT_WAN") or None
+    if a.wan is not None and a.recorded_wan is not None and a.wan != a.recorded_wan:
+        p.error(f"data dir {a.data_dir} belongs to WAN '{a.recorded_wan}', not '{a.wan}'")
+    a.wan = a.wan if a.wan is not None else (a.recorded_wan or "wan1")
     checks = [
         (1 <= a.window_days <= 120, "--window-days must be 1-120"),
         (1 <= a.last_n <= 50, "--last-n must be 1-50"),
@@ -479,6 +520,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         ),
         (0 <= a.max_household_mbit <= 1000, "--max-household-mbit must be 0-1000"),
         (1 <= a.passive_days <= 90, "--passive-days must be 1-90"),
+        (WAN_LABEL_RE.fullmatch(a.wan) is not None, "--wan must be 1-32 characters from A-Z a-z 0-9 _ -"),
     ]
     for ok, msg in checks:
         if not ok:
@@ -506,6 +548,13 @@ def main(argv: list[str] | None = None) -> int:
     except (InputError, OSError) as exc:
         print(f"rrul-shadow-analyzer: {exc}", file=sys.stderr)
         return 1
+    if rows and a.recorded_wan is None:
+        print(
+            f"rrul-shadow-analyzer: data dir {a.data_dir} has rows but no recorded WAN; record the WAN they "
+            f"measured with: printf '%s\\n' <label> > {a.data_dir / 'wan'}",
+            file=sys.stderr,
+        )
+        return 2
 
     passive: dict[int, dict] = {}
     if a.no_passive:
@@ -515,7 +564,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         end = int(datetime.combine(day + timedelta(days=1), datetime.min.time(), CT).timestamp())
         end = min(end, int(now.timestamp())) // PASSIVE_STEP * PASSIVE_STEP
-        passive, why = passive_evidence(a.prom_cmd, end, a.passive_days)
+        passive, why = passive_evidence(a.prom_cmd, end, a.passive_days, a.wan)
         passive_status = (
             f"{a.passive_days} d of 5-min aggregates" if why == "ok" else f"unavailable: {why}"
         )
@@ -525,6 +574,7 @@ def main(argv: list[str] | None = None) -> int:
         "shadow": True,
         "note": "Descriptive only; nothing reads this file and no live setting was changed.",
         "date": day.isoformat(),
+        "wan": a.wan,
         "generated": now.isoformat(timespec="seconds"),
         "window": {
             "first": (day - timedelta(days=s.window_days - 1)).isoformat(),

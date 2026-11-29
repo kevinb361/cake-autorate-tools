@@ -145,6 +145,13 @@ that queries your Prometheus read-only. Called as `CMD q EXPR TIME` or `CMD rang
 API's `.data.result` JSON. Name it in `RRUL_SLOT_PROM_CMD` or `CAPACITY_SWEEP_PROM_CMD`; the built-in default name,
 `prom-ro`, is not shipped here.
 
+**Which WAN (rrul-slot, analyzer and capacity sweep):** they query the exporter's metrics for one wan label, default
+`wan1`. Set `RRUL_SLOT_WAN` / `CAPACITY_SWEEP_WAN` to your exporter's name for the link under test, and on a
+multi-WAN site list the others (e.g. `wan2`) in `RRUL_SLOT_OTHER_WANS` / `CAPACITY_SWEEP_OTHER_WANS` so the path
+check also catches a test that left by another WAN. Each data dir belongs to one WAN, recorded in `<data dir>/wan`
+on the first run; a run or analysis for another WAN is refused, so measure each link in its own data dir. A data dir
+with older rows and no record must be given one first: `printf '%s\n' <label> > <data dir>/wan`.
+
 **Time zone:** rrul-slot's sweep schedule, the analyzer's hours and the capacity sweep's local-time columns use US
 Central time (`America/Chicago`), fixed in the scripts.
 

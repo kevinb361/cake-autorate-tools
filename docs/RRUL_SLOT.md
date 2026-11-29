@@ -44,7 +44,7 @@ the control and at lower caps.
 
 | Call | What it does | Exit |
 |---|---|---|
-| `hold <mbit>` (400-900) | Freezes `cake-autorate-spectrum` and sets the Spectrum CAKE download bandwidth. The **first** hold arms a transient timer that runs `restore` 600 s later (the dead-man); later holds keep that deadline | 0; 2 usage, 3 refused (no freezer support, unit inactive), 4 lock busy, 5 dead-man not armed, 6 freeze failed (it attempted a restore and discards that attempt's result, so whether the controller recovered is unknown), 7 rate check failed (still frozen) |
+| `hold <mbit>` (400-900) | Freezes the tested WAN's cake-autorate unit and sets that WAN's CAKE download bandwidth. The **first** hold arms a transient timer that runs `restore` 600 s later (the dead-man); later holds keep that deadline | 0; 2 usage, 3 refused (no freezer support, unit inactive), 4 lock busy, 5 dead-man not armed, 6 freeze failed (it attempted a restore and discards that attempt's result, so whether the controller recovered is unknown), 7 rate check failed (still frozen) |
 | `restore` | Thaws and restarts the controller and its state bridge (about 1 s of Silicom bypass), verifies it is active, unfrozen and inline, then cancels the timer. Waits for the lock without limit; up to three attempts | 0 (also "nothing held"); 8 failed, marker kept |
 | `status` | Read-only `unit=.. freezer=.. rate=.. hold_since=.. dead_man_pending=yes/no` | 0 |
 
@@ -103,6 +103,7 @@ includes the previous held run.
 **Shaper access.** The alias in `RRUL_SLOT_SHAPER_SSH` must be able to run `wanctl-sweep-cap` as root: either it logs in
 as root, or set `RRUL_SLOT_SWEEP_CAP_CMD="sudo -n /usr/local/sbin/wanctl-sweep-cap"` with a NOPASSWD rule limited to
 that command. Which one the site uses is not recorded here; confirm it with one attended `status` call before enabling.
+The helper's hold acts on whichever link it is installed for; rrul-slot does not pass it a WAN.
 
 ## Safety and validity rules
 
@@ -114,12 +115,13 @@ The rules are carried over from `capacity-sweep.sh` where they still apply to a 
 | Run lock | One run at a time per data dir (`flock`); a second run exits at once and writes no row | 75 |
 | Competing load | Any local `flent`, `netperf`, `iperf3 -c` or `irtt client` at start or right before the load: skip (detection only, never killed). Checked only before the load, since the run's own flent starts netperf and irtt | 75 |
 | Failed competing-load check | `pgrep` missing, or exiting with anything other than 0 (found) or 1 (none): the run is invalid and no load starts. A check that could not run never counts as "no competing load" | 1 |
-| Idle gate | Spectrum CAKE throughput (1 min rate) at every 15 s point of the last 2 minutes below 20 Mbit down **and** 3 Mbit up | 75 |
+| Idle gate | The tested WAN's CAKE throughput (1 min rate) at every 15 s point of the last 2 minutes below 20 Mbit down **and** 3 Mbit up | 75 |
 | Sustained breach | A separate `fping` (200 ms) watches during the load: 3 consecutive checks at most 2 s apart of the last 10 pings, each over the limit (loss >= 30% or median > idle + 250 ms), kills flent's process group at once | 3 |
 | Watch telemetry | The watch `fping` exiting, stale (newest sample > 3 s old) or unparsable during the load: kill and stop | 1 |
 | flent result | flent non-zero exit, not exactly one data file for this run, or a data file that fails validation (below) | 1 |
 | Missing telemetry | A Prometheus range missing any point of its window, unordered points, a non-finite/negative value, or a shaper exporter sample older than 30 s | 1 |
-| Path check | The Spectrum CAKE download byte increase over the run must be at least 80% of the flent download bytes, and the ATT increase at most 20% of them | 1 |
+| Path check | The tested WAN's CAKE download byte increase over the run must be at least 80% of the flent download bytes, and the summed increase of the other WANs (`RRUL_SLOT_OTHER_WANS`, if set) at most 20% of them | 1 |
+| WAN settings | `RRUL_SLOT_WAN` or an `RRUL_SLOT_OTHER_WANS` entry not 1-32 characters from `A-Z a-z 0-9 _ -`, the tested WAN listed among the others, more than 8 others, or an `RRUL_SLOT_SHAPER_CONFIG` that is not a plain absolute path: usage error before any query or load. Also the data dir: recorded for another WAN, an unreadable record, or rows without a record (see [Configuration](#configuration)) | 2 |
 | Deadline | A watchdog in its own session sends the script TERM at `--wall-sec`: it tears down owned processes (and restores a held cap) and ends as `deadline`; KILL follows 30 s later. The watchdog checks the process start time, so it never signals a reused pid. The script is not run under `timeout(1)`, so signals sent to it reach its own traps (uutils' `timeout` KILLs its child on INT/HUP). The load is only started if its worst case (with defaults about 250 s) still fits | 124 / 1 |
 | Signals | TERM/INT/HUP: owned process groups get TERM, then KILL, then the run ends as `aborted` (a sweep restores first) | 143/130/129 |
 | Sweep: shaper not clean | `status` unreadable, or not active/unfrozen/unheld/no pending dead-man timer: nothing is held | 1 |
@@ -203,8 +205,8 @@ Appended in v2:
 | `tested_cap` | `adaptive` (single: controller live) or the held download cap in Mbit (sweep) |
 | `sweep_id`, `sweep_order` | sweep: the run id shared by its rows, and this row's position `N/M` in the random order |
 | `restore` | sweep: `ok`, `failed:rc=N`, `unverified:<state>`, or `none` when nothing was held |
-| `household_dl_mbit` | Spectrum CAKE download bytes over the load window + 15 s minus flent's download goodput, as Mbit/s (clamped at 0); an upper bound, see below |
-| `pre_dl_mbit` | Spectrum CAKE download rate over the 5 min before the load (all traffic); in a sweep, the first run's is the pre-sweep household rate |
+| `household_dl_mbit` | The tested WAN's CAKE download bytes over the load window + 15 s minus flent's download goodput, as Mbit/s (clamped at 0); an upper bound, see below |
+| `pre_dl_mbit` | The tested WAN's CAKE download rate over the 5 min before the load (all traffic); in a sweep, the first run's is the pre-sweep household rate |
 | `rtt_delta_avg_ms`, `rtt_delta_max_ms` | controller RTT delta over the load window; `pre_*`: the 5 min before |
 | `nongreen_frac` | fraction of 15 s samples with download congestion state above GREEN; `pre_*` likewise |
 | `dl_drops` | CAKE download drops over the load window; `pre_*` likewise |
@@ -236,7 +238,20 @@ environment variables, then `~/.config/wanctl-rrul/env` (override with `RRUL_SLO
 `RRUL_SLOT_KEY=VALUE` lines, is parsed rather than sourced, and must not be readable by group or others.
 `deploy/rrul-slot/env.example` lists the keys with placeholders, including the sweep keys `RRUL_SLOT_SWEEP_SLOTS`,
 `RRUL_SLOT_SWEEP_CAPS` (1-3 caps, 450-900 Mbit), `RRUL_SLOT_SWEEP_CONTROL` (default 780) and
-`RRUL_SLOT_SWEEP_CAP_CMD`.
+`RRUL_SLOT_SWEEP_CAP_CMD`, and the WAN keys below.
+
+**Which WAN.** rrul-slot reads the exporter's metrics for one wan label, `RRUL_SLOT_WAN` (default `wan1`): the idle
+gate, shaped rates, context and path check all use it. Set it to the name your cake-metrics-exporter uses for the
+link under test (`CAKE_EXPORTER_WANS`). With more than one shaped link, list the others in `RRUL_SLOT_OTHER_WANS`
+(e.g. `wan2`) so the path check also proves the load did not leave by another WAN; left empty, that half of the check
+is skipped. `--shaper-ssh` reads `max_dl_shaper_rate_kbps` from `/etc/cake-autorate/config.<WAN>.sh` unless
+`RRUL_SLOT_SHAPER_CONFIG` names another file.
+
+**One data dir per WAN.** The CSV rows carry no WAN column, so the data dir is the WAN's identity: the first run
+records `RRUL_SLOT_WAN` in `<data dir>/wan`, and a later run with another label is refused (exit 2, before any query
+or load). Measure a second link with its own `--data-dir` / `RRUL_SLOT_DATA_DIR`. A data dir that already has rows
+(`rrul.csv` or `rrul-v2.csv`) but no record, from before this check existed, is refused by rrul-slot and by the
+analyzer until you record the WAN those rows measured: `printf '%s\n' <label> > <data dir>/wan`.
 
 The endpoint must run a forking `netserver` and an `irtt` server, and answer ICMP. The measurement host needs bash,
 flent (with netperf, irtt and fping), jq, gzip, GNU awk, coreutils, util-linux (`flock`, `setsid`), procps (`pgrep`) and a
@@ -351,7 +366,11 @@ indefinitely; prune raw `runs/` by hand after any analysis that needs them. The 
 and the reasons. **It is a shadow output only**: nothing reads it, and it changes no setting. With `--prom-cmd`
 (default `RRUL_SLOT_PROM_CMD` or `prom-ro`) it adds passive evidence per hour from the controller's 15 s metrics over
 the last `--passive-days` (default 28): household traffic, RTT delta average and maximum, minimum shaped rate,
-non-green fraction and CAKE peak delay, as p50/p95 of 5-minute aggregates. A failing or missing query command is
+non-green fraction and CAKE peak delay, as p50/p95 of 5-minute aggregates. The queries use the data dir's recorded WAN
+(`<data dir>/wan`, see [Configuration](#configuration)), so the passive evidence and the sweep rows describe the same
+link; the report's `wan` field and title name it. `--wan` or a non-empty `RRUL_SLOT_WAN` that differs from the record
+is refused (exit 2) before any query or output; without a record they apply, else `wan1`. Rows without a record are
+refused (exit 2) until the WAN is recorded. A failing or missing query command is
 reported as `unavailable` and the table is still written; `--no-passive` skips it.
 
 Rule per hour, over sweep rows of the last `--window-days` (default 14):

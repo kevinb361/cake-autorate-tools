@@ -30,16 +30,17 @@ time-of-day observation, not the line's fixed capacity. Treat these as confounde
 | Run lock | One sweep at a time per data dir (`flock`); a second run exits at once | 75 |
 | Competing load | Any local `iperf3 -c`, `flent`, `netperf` or `irtt client` before the run or a step: skip/stop (detection only, never killed) | 75 / 1 |
 | Failed competing-load check | `pgrep` missing or exiting with anything but 0 (found) / 1 (none): run invalid, no load started | 1 |
-| Idle gate | Spectrum CAKE throughput (1 min rate) at every 15 s point of the last 2 minutes must stay below 20 Mbit down **and** 3 Mbit up | 75 |
+| Idle gate | The tested WAN's CAKE throughput (1 min rate) at every 15 s point of the last 2 minutes must stay below 20 Mbit down **and** 3 Mbit up | 75 |
 | Missing telemetry | A Prometheus range that misses any point of its window, has unordered points, or has a non-finite/negative value; a shaper exporter sample older than 30 s; `fping` exiting, stale (newest sample > 3 s old), unparsable, or not covering the step: stop at once, run invalid | 1 |
 | Sustained breach | During load, 3 consecutive checks at most 2 s apart of the last 10 pings, each over the limit (loss >= 30% or median > idle + 250 ms): kill the step's load at once | 3 |
 | Floor | Shaped download at or below 100 Mbit during a step | 3 |
 | Knee | After a valid step: loss > 20% or median > idle + 150 ms ends the sweep normally | 0 |
-| Path check | The Spectrum CAKE download byte increase over the step must be at least 80% of the iperf3 bytes received, and the ATT increase at most 20% of them | 1 |
+| Path check | The tested WAN's CAKE download byte increase over the step must be at least 80% of the iperf3 bytes received, and the summed increase of the other WANs (`CAPACITY_SWEEP_OTHER_WANS`, if set) at most 20% of them | 1 |
 | Tool/parser failure | iperf3 non-zero exit or error JSON, unparsable result | 1 |
 | Deadline | The script re-runs itself under `timeout`: at `--wall-sec` it gets TERM, tears down its owned load and ends as `deadline`; KILL follows 30 s later. A step whose worst case (all timeouts included) cannot finish before the deadline is not started (`incomplete`) | 124 / 1 |
 | Signals | TERM/INT/HUP: owned process groups get TERM, then KILL, then the run ends as `aborted` | 143/130/129 |
 | Option without value | e.g. a trailing `--host`: usage error | 2 |
+| WAN settings and data dir | A bad WAN label, the tested WAN among the others, more than 8 others or a bad `CAPACITY_SWEEP_SHAPER_CONFIG`; a data dir recorded for another WAN, an unreadable record, or rows without a record: refused before any query or load | 2 |
 
 The breach and knee rules are the ones used in the attended 2026-10-20 sessions. Every child (fping, iperf3 under
 `timeout`) starts in its own process group via `setsid`; teardown signals only those groups, never processes found by
@@ -59,6 +60,20 @@ environment variables, then `~/.config/wanctl-sweep/env` (override with `CAPACIT
 
 The endpoint must run a forking iperf3 server and answer ICMP. An endpoint known to bottleneck below the line rate can
 be listed in `CAPACITY_SWEEP_UNSUITABLE_HOSTS` so it is refused.
+
+**Which WAN.** The script reads the exporter's metrics for one wan label, `CAPACITY_SWEEP_WAN` (default `wan1`): the
+idle gate, shaped rate, peak delay and path check all use it. Set it to the name your cake-metrics-exporter uses for
+the link under test (`CAKE_EXPORTER_WANS`). With more than one shaped link, list the others in
+`CAPACITY_SWEEP_OTHER_WANS` (e.g. `wan2`) so the path check also proves the load did not leave by another WAN; left
+empty, that half of the check is skipped. `--shaper-ssh` reads `max_dl_shaper_rate_kbps` from
+`/etc/cake-autorate/config.<WAN>.sh` unless `CAPACITY_SWEEP_SHAPER_CONFIG` names another file. Labels are 1-32
+characters from `A-Z a-z 0-9 _ -`; anything else is a usage error (exit 2) before any query or load.
+
+**One data dir per WAN.** The first sweep records its WAN in `<data dir>/wan`; a later sweep with another
+`CAPACITY_SWEEP_WAN` is refused (exit 2, before any query or load), so sweeps of different links never share
+`sweeps.csv`. To sweep a second link, give it its own `--data-dir` / `CAPACITY_SWEEP_DATA_DIR`. A data dir that already
+has rows but no record (written before this check existed) is refused too, until you record the WAN those rows
+measured: `printf '%s\n' <label> > <data dir>/wan`.
 
 ## Install and use (measurement host, user account)
 
@@ -173,7 +188,7 @@ The current sweep measures the line *with* the adaptive controller in the loop, 
 confounder. A fixed-rate mode would hold the shaper at a known rate for the duration of a sweep so the knee reflects the
 line and the CAKE queue alone. Two ways to do it:
 
-1. **Pause cake-autorate.** Stop `cake-autorate-spectrum.service` (and its state bridge), set the CAKE `bandwidth` on
+1. **Pause cake-autorate.** Stop the tested WAN's cake-autorate instance (and its state bridge), set the CAKE `bandwidth` on
    both shaper interfaces to a fixed value with `tc qdisc change`, run the sweep, then restart the pair, which restores
    adaptive shaping. Risk: while paused, nothing reacts to real congestion, so household traffic during the sweep sees
    whatever the fixed rate gives. Steering consumes the bridge's state, so it sees stale or missing state.

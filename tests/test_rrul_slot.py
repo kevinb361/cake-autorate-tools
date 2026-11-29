@@ -146,14 +146,15 @@ case $1:$2 in
       *dropped*) scalar 12 ;;
       *) scalar 4.2 ;;
     esac ;;
-  q:*spectrum*) scalar "${FAKE_SPEC_BYTES:-5800000000}" ;;
-  q:*att*) scalar "${FAKE_ATT_BYTES:-1000}" ;;
+  q:*'wan=~'*) scalar "${FAKE_OTHER_BYTES:-1000}" ;;
+  q:*cake_tin_sent_bytes_total*) scalar "${FAKE_WAN_BYTES:-5800000000}" ;;
   *) echo "unexpected prom-ro call: $*" >&2; exit 2 ;;
 esac
 """
 
 FAKE_SSH = r"""#!/usr/bin/env bash
 echo $$ >> "$FAKE_DIR/ssh.pids"
+printf '%s\n' "$*" >> "$FAKE_DIR/ssh.args"
 case ${FAKE_SSH_MODE:-ok} in
   hang) while :; do sleep 1; done ;;
 esac
@@ -299,6 +300,8 @@ def env(tmp_path: Path, host_tools: Path) -> dict[str, str]:
         "FAKE_DIR": str(fake_dir),
         "RRUL_SLOT_CONFIG": str(tmp_path / "no-config"),
         "RRUL_SLOT_HOST": "192.0.2.10",
+        "RRUL_SLOT_WAN": "wan1",
+        "RRUL_SLOT_OTHER_WANS": "wan2",
         "RRUL_SLOT_FLENT_CMD": "fake-flent",
         "RRUL_SLOT_LEAD_SEC": "0",
         "RRUL_SLOT_POLL_SEC": "1",
@@ -381,7 +384,7 @@ def test_complete_run_appends_one_validated_row(tmp_path: Path, env: dict[str, s
     assert row["max_dl_config_kbps"] == ""
     assert row["local_tz"] in ("CDT", "CST") and len(row["dow"]) == 3
     assert row["run"].startswith("slot-") and (tmp_path / "data" / "runs" / row["run"]).is_dir()
-    # context: household = Spectrum CAKE download bytes beyond flent's over the window + 15 s (74-75 s: the window's
+    # context: household = the tested WAN's CAKE download bytes beyond flent's over the window + 15 s (74-75 s: the window's
     # edges are rounded inwards to whole seconds)
     flent_bytes = sum(int(r * 1e6 * 60 / 8) for r in (26.5, 23.3, 27.2, 686.2))
     assert row["household_dl_mbit"] in {
@@ -513,8 +516,8 @@ def test_null_throughput_is_unavailable(tmp_path: Path, env: dict[str, str]) -> 
         ({"FAKE_FLENT_MODE": "empty"}, "flent-parse:no-result"),
         ({"FAKE_PROM_MODE": "noshaped"}, "telemetry-missing:shaped-dl"),
         ({"FAKE_PROM_MODE": "stale-exporter"}, "telemetry-stale:shaper-exporter"),
-        ({"FAKE_SPEC_BYTES": "1000"}, "path-check:spectrum"),
-        ({"FAKE_ATT_BYTES": "4000000000"}, "path-check:att"),
+        ({"FAKE_WAN_BYTES": "1000"}, "path-check:wan-delta-below-goodput"),
+        ({"FAKE_OTHER_BYTES": "4000000000"}, "path-check:other-wan-rise"),
     ],
 )
 def test_run_failures_are_invalid_rows_without_measurements(
@@ -648,6 +651,50 @@ def test_shaper_max_is_read_into_the_csv(tmp_path: Path, env: dict[str, str]) ->
     proc = _run(tmp_path, env, "--shaper-ssh", "shaper-alias")
     assert proc.returncode == 0, _diag(proc, tmp_path)
     assert _rows(tmp_path)[0]["max_dl_config_kbps"] == "780000"
+    # The shaper config path follows the WAN label unless set.
+    assert "/etc/cake-autorate/config.wan1.sh" in (Path(env["FAKE_DIR"]) / "ssh.args").read_text()
+
+
+def test_configured_shaper_config_path_is_read(tmp_path: Path, env: dict[str, str]) -> None:
+    proc = _run(tmp_path, {**env, "RRUL_SLOT_SHAPER_CONFIG": "/etc/cake-autorate/site.sh"}, "--shaper-ssh", "shaper-alias")
+    assert proc.returncode == 0, _diag(proc, tmp_path)
+    args = (Path(env["FAKE_DIR"]) / "ssh.args").read_text()
+    assert "/etc/cake-autorate/site.sh" in args and "config.wan1.sh" not in args
+
+
+def test_queries_use_the_configured_wan_label(tmp_path: Path, env: dict[str, str]) -> None:
+    proc = _run(tmp_path, {**env, "RRUL_SLOT_WAN": "wan2", "RRUL_SLOT_OTHER_WANS": "wan1 wan3"})
+    assert proc.returncode == 0, _diag(proc, tmp_path)
+    calls = (Path(env["FAKE_DIR"]) / "prom.calls").read_text()
+    assert 'wan="wan2"' in calls and 'wan=~"wan1|wan3"' in calls
+    assert 'wan="wan1"' not in calls
+
+
+def test_empty_other_wans_skips_the_other_wan_check(tmp_path: Path, env: dict[str, str]) -> None:
+    proc = _run(tmp_path, {**env, "RRUL_SLOT_OTHER_WANS": "", "FAKE_OTHER_BYTES": "4000000000"})
+    assert proc.returncode == 0, _diag(proc, tmp_path)
+    assert "wan=~" not in (Path(env["FAKE_DIR"]) / "prom.calls").read_text()
+    assert "no other WANs configured" in proc.stderr
+    assert _rows(tmp_path)[0]["status"] == "complete"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"RRUL_SLOT_WAN": 'wan1"}'},
+        {"RRUL_SLOT_WAN": "a" * 33},
+        {"RRUL_SLOT_OTHER_WANS": "wan2 bad|re"},
+        {"RRUL_SLOT_OTHER_WANS": "wan1"},
+        {"RRUL_SLOT_OTHER_WANS": " ".join(f"w{i}" for i in range(9))},
+        {"RRUL_SLOT_SHAPER_CONFIG": "relative.sh"},
+        {"RRUL_SLOT_SHAPER_CONFIG": "/etc/../x.sh"},
+        {"RRUL_SLOT_SHAPER_CONFIG": "/etc/x.sh'; id; '"},
+    ],
+)
+def test_bad_wan_settings_are_usage_errors(tmp_path: Path, env: dict[str, str], extra: dict[str, str]) -> None:
+    proc = _run(tmp_path, {**env, **extra})
+    assert proc.returncode == 2, _diag(proc, tmp_path)
+    assert not (Path(env["FAKE_DIR"]) / "prom.calls").exists()
 
 
 def test_deadline_refuses_a_load_that_cannot_finish(tmp_path: Path, env: dict[str, str]) -> None:
@@ -799,3 +846,57 @@ def test_unit_path_resolves_user_installed_prom_cmd(tmp_path: Path, unit: Path) 
         check=False,
     )
     assert found.stdout.strip() == str(home / ".local/bin/prom-ro"), found
+
+
+def test_other_wans_are_not_glob_expanded(tmp_path: Path, env: dict[str, str]) -> None:
+    # "wan?" would match the file wan2 in the working directory if the list were glob-expanded.
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    (cwd / "wan2").touch()
+    proc = subprocess.run(
+        ["bash", str(SCRIPT), "--data-dir", str(tmp_path / "data"), "--mode", "single", "slot"],
+        env={**env, "RRUL_SLOT_OTHER_WANS": "wan?"},
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        timeout=25,
+        check=False,
+    )
+    assert proc.returncode == 2, _diag(proc, tmp_path)
+    assert "'wan?'" in proc.stderr
+    assert not (Path(env["FAKE_DIR"]) / "prom.calls").exists()
+
+
+def test_other_wans_split_on_newlines(tmp_path: Path, env: dict[str, str]) -> None:
+    proc = _run(tmp_path, {**env, "RRUL_SLOT_OTHER_WANS": "wan2\nwan3"})
+    assert proc.returncode == 0, _diag(proc, tmp_path)
+    assert 'wan=~"wan2|wan3"' in (Path(env["FAKE_DIR"]) / "prom.calls").read_text()
+
+
+def test_data_dir_records_its_wan_and_refuses_another(tmp_path: Path, env: dict[str, str]) -> None:
+    proc = _run(tmp_path, env)
+    assert proc.returncode == 0, _diag(proc, tmp_path)
+    assert (tmp_path / "data" / "wan").read_text() == "wan1\n"
+    (Path(env["FAKE_DIR"]) / "prom.calls").unlink()
+    proc = _run(tmp_path, {**env, "RRUL_SLOT_WAN": "wan3"})
+    assert proc.returncode == 2, _diag(proc, tmp_path)
+    assert "belongs to WAN 'wan1'" in proc.stderr
+    assert not (Path(env["FAKE_DIR"]) / "prom.calls").exists() and len(_pids(env, "flent")) == 1
+    assert len(_rows(tmp_path)) == 1
+
+
+@pytest.mark.parametrize(("name", "record"), [("rrul.csv", None), ("rrul-v2.csv", None), ("rrul-v2.csv", "x y\n")])
+def test_unrecorded_or_bad_wan_record_with_history_is_refused(
+    tmp_path: Path, env: dict[str, str], name: str, record: str | None
+) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / name).write_text("old,history\n", encoding="utf-8")
+    if record is not None:
+        (data / "wan").write_text(record, encoding="utf-8")
+    proc = _run(tmp_path, env)
+    assert proc.returncode == 2, _diag(proc, tmp_path)
+    assert not (Path(env["FAKE_DIR"]) / "prom.calls").exists() and not _pids(env, "flent")
+    assert (data / name).read_text() == "old,history\n"
+    if record is None:
+        assert "no recorded WAN" in proc.stderr and not (data / "wan").exists()

@@ -115,14 +115,15 @@ case $1:$2 in
     series 450 780 "$3" "$4" "$5" ;;
   range:*peak_delay*) series 2.5 3.1 "$3" "$4" "$5" ;;
   q:*timestamp*) [ "$mode" = stale-exporter ] && scalar 120 || scalar 3 ;;
-  q:*spectrum*) scalar "${FAKE_SPEC_BYTES:-1800000000}" ;;
-  q:*att*) scalar "${FAKE_ATT_BYTES:-1000}" ;;
+  q:*'wan=~'*) scalar "${FAKE_OTHER_BYTES:-1000}" ;;
+  q:*cake_tin_sent_bytes_total*) scalar "${FAKE_WAN_BYTES:-1800000000}" ;;
   *) echo "unexpected prom-ro call: $*" >&2; exit 2 ;;
 esac
 """
 
 FAKE_SSH = r"""#!/usr/bin/env bash
 echo $$ >> "$FAKE_DIR/ssh.pids"
+printf '%s\n' "$*" >> "$FAKE_DIR/ssh.args"
 case ${FAKE_SSH_MODE:-ok} in
   hang) while :; do sleep 1; done ;;
 esac
@@ -262,6 +263,8 @@ def env(tmp_path: Path, host_tools: Path) -> dict[str, str]:
         "FAKE_DIR": str(fake_dir),
         "CAPACITY_SWEEP_CONFIG": str(tmp_path / "no-config"),
         "CAPACITY_SWEEP_HOST": "192.0.2.10",
+        "CAPACITY_SWEEP_WAN": "wan1",
+        "CAPACITY_SWEEP_OTHER_WANS": "wan2",
         "CAPACITY_SWEEP_LEAD_SEC": "0",
         "CAPACITY_SWEEP_OMIT_SEC": "0",
         "CAPACITY_SWEEP_POLL_SEC": "1",
@@ -737,8 +740,8 @@ def test_real_pgrep_error_passes_through_the_fake(env: dict[str, str], host_tool
         ({"FAKE_IPERF_MODE": "badjson"}, "iperf3-json"),
         ({"FAKE_PROM_MODE": "noshaped"}, "telemetry-missing:shaped-rate"),
         ({"FAKE_PROM_MODE": "stale-exporter"}, "telemetry-stale:shaper-exporter"),
-        ({"FAKE_SPEC_BYTES": "1000"}, "path-check:spectrum"),
-        ({"FAKE_ATT_BYTES": "900000000"}, "path-check:att"),
+        ({"FAKE_WAN_BYTES": "1000"}, "path-check:wan-delta"),
+        ({"FAKE_OTHER_BYTES": "900000000"}, "path-check:other-wan-rise"),
     ],
 )
 def test_step_failures_are_invalid_without_rows(
@@ -823,6 +826,55 @@ def test_shaper_max_is_read_into_the_csv(tmp_path: Path, env: dict[str, str]) ->
     proc = _run(tmp_path, env, "--shaper-ssh", "shaper-alias", rates="400")
     assert proc.returncode == 0, _diag(tmp_path, proc)
     assert _csv_rows(tmp_path)[1].split(",")[14] == "780000"
+    # The shaper config path follows the WAN label unless set.
+    assert "/etc/cake-autorate/config.wan1.sh" in (Path(env["FAKE_DIR"]) / "ssh.args").read_text()
+
+
+def test_configured_shaper_config_path_is_read(tmp_path: Path, env: dict[str, str]) -> None:
+    proc = _run(
+        tmp_path,
+        {**env, "CAPACITY_SWEEP_SHAPER_CONFIG": "/etc/cake-autorate/site.sh"},
+        "--shaper-ssh",
+        "shaper-alias",
+        rates="400",
+    )
+    assert proc.returncode == 0, _diag(tmp_path, proc)
+    args = (Path(env["FAKE_DIR"]) / "ssh.args").read_text()
+    assert "/etc/cake-autorate/site.sh" in args and "config.wan1.sh" not in args
+
+
+def test_queries_use_the_configured_wan_label(tmp_path: Path, env: dict[str, str]) -> None:
+    proc = _run(tmp_path, {**env, "CAPACITY_SWEEP_WAN": "wan2", "CAPACITY_SWEEP_OTHER_WANS": "wan1 wan3"}, rates="400")
+    assert proc.returncode == 0, _diag(tmp_path, proc)
+    calls = (Path(env["FAKE_DIR"]) / "prom.calls").read_text()
+    assert 'wan="wan2"' in calls and 'wan=~"wan1|wan3"' in calls
+    assert 'wan="wan1"' not in calls
+
+
+def test_empty_other_wans_skips_the_other_wan_check(tmp_path: Path, env: dict[str, str]) -> None:
+    proc = _run(tmp_path, {**env, "CAPACITY_SWEEP_OTHER_WANS": "", "FAKE_OTHER_BYTES": "900000000"}, rates="400")
+    assert proc.returncode == 0, _diag(tmp_path, proc)
+    assert "wan=~" not in (Path(env["FAKE_DIR"]) / "prom.calls").read_text()
+    assert "no other WANs configured" in proc.stderr
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"CAPACITY_SWEEP_WAN": 'wan1"}'},
+        {"CAPACITY_SWEEP_WAN": "a" * 33},
+        {"CAPACITY_SWEEP_OTHER_WANS": "wan2 bad|re"},
+        {"CAPACITY_SWEEP_OTHER_WANS": "wan1"},
+        {"CAPACITY_SWEEP_OTHER_WANS": " ".join(f"w{i}" for i in range(9))},
+        {"CAPACITY_SWEEP_SHAPER_CONFIG": "relative.sh"},
+        {"CAPACITY_SWEEP_SHAPER_CONFIG": "/etc/../x.sh"},
+        {"CAPACITY_SWEEP_SHAPER_CONFIG": "/etc/x.sh'; id; '"},
+    ],
+)
+def test_bad_wan_settings_are_usage_errors(tmp_path: Path, env: dict[str, str], extra: dict[str, str]) -> None:
+    proc = _run(tmp_path, {**env, **extra}, rates="400")
+    assert proc.returncode == 2, _diag(tmp_path, proc)
+    assert not (Path(env["FAKE_DIR"]) / "prom.calls").exists()
 
 
 def test_deadline_during_run_tears_down_owned_children(tmp_path: Path, env: dict[str, str]) -> None:
@@ -874,3 +926,65 @@ def test_sigterm_tears_down_only_owned_processes(tmp_path: Path, env: dict[str, 
     finally:
         decoy.kill()
         decoy.wait()
+
+
+def test_other_wans_are_not_glob_expanded(tmp_path: Path, env: dict[str, str]) -> None:
+    # "wan?" would match the file wan2 in the working directory if the list were glob-expanded.
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    (cwd / "wan2").touch()
+    proc = subprocess.run(
+        _args(tmp_path, rates="400"),
+        env={**env, "CAPACITY_SWEEP_OTHER_WANS": "wan?"},
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        timeout=25,
+        check=False,
+    )
+    assert proc.returncode == 2, _diag(tmp_path, proc)
+    assert "'wan?'" in proc.stderr
+    assert not (Path(env["FAKE_DIR"]) / "prom.calls").exists()
+
+
+def test_other_wans_split_on_newlines(tmp_path: Path, env: dict[str, str]) -> None:
+    proc = _run(tmp_path, {**env, "CAPACITY_SWEEP_OTHER_WANS": "wan2\nwan3"}, rates="400")
+    assert proc.returncode == 0, _diag(tmp_path, proc)
+    assert 'wan=~"wan2|wan3"' in (Path(env["FAKE_DIR"]) / "prom.calls").read_text()
+
+
+def test_data_dir_records_its_wan_and_refuses_another(tmp_path: Path, env: dict[str, str]) -> None:
+    proc = _run(tmp_path, env, rates="400")
+    assert proc.returncode == 0, _diag(tmp_path, proc)
+    assert (tmp_path / "data" / "wan").read_text() == "wan1\n"
+    (Path(env["FAKE_DIR"]) / "prom.calls").unlink()
+    proc = _run(tmp_path, {**env, "CAPACITY_SWEEP_WAN": "wan3"}, rates="400")
+    assert proc.returncode == 2, _diag(tmp_path, proc)
+    assert "belongs to WAN 'wan1'" in proc.stderr
+    assert not (Path(env["FAKE_DIR"]) / "prom.calls").exists() and len(_pids(env, "iperf3")) == 1
+    assert len(_csv_rows(tmp_path)) == 2  # header + the first sweep's row, nothing appended
+
+
+@pytest.mark.parametrize("record", [None, "wan1|x\n"])
+def test_unrecorded_or_bad_wan_record_with_history_is_refused(
+    tmp_path: Path, env: dict[str, str], record: str | None
+) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "sweeps.csv").write_text("old,history\n", encoding="utf-8")
+    if record is not None:
+        (data / "wan").write_text(record, encoding="utf-8")
+    proc = _run(tmp_path, env, rates="400")
+    assert proc.returncode == 2, _diag(tmp_path, proc)
+    assert not (Path(env["FAKE_DIR"]) / "prom.calls").exists() and not _pids(env, "iperf3")
+    assert (data / "sweeps.csv").read_text() == "old,history\n"
+    if record is None:
+        assert "no recorded WAN" in proc.stderr and not (data / "wan").exists()
+
+
+def test_recorded_history_is_accepted_after_migration(tmp_path: Path, env: dict[str, str]) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "wan").write_text("wan1\n", encoding="utf-8")
+    proc = _run(tmp_path, env, rates="400")
+    assert proc.returncode == 0, _diag(tmp_path, proc)

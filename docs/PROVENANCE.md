@@ -41,21 +41,21 @@ the SHA-256 of the source file at the named wanctl commit:
 | `deploy/systemd/bpctl-silicom.service` | same | 7677720f | b95150ebd349 | verbatim |
 | `deploy/systemd/silicom-bypass-init.service` | same | 7677720f | a6a19d5d4b88 | verbatim |
 | `deploy/systemd/silicom-bypass-watchdog@.service` | same | 7677720f | 9a94d62e2d28 | verbatim |
-| `scripts/rrul-slot.sh` | same | 7677720f | 9d4d71d88596 | edited (K) |
-| `scripts/rrul_shadow_analyzer.py` | same | **13b1cf44** | a6134e7dff5f | edited (D, K) |
-| `deploy/rrul-slot/env.example` | same | 7677720f | c38f71a81c8c | verbatim |
+| `scripts/rrul-slot.sh` | same | 7677720f | 9d4d71d88596 | edited (K, M) |
+| `scripts/rrul_shadow_analyzer.py` | same | **13b1cf44** | a6134e7dff5f | edited (D, K, M) |
+| `deploy/rrul-slot/env.example` | same | 7677720f | c38f71a81c8c | edited (M) |
 | `deploy/rrul-slot/wanctl-rrul-slot.service` | same | 7677720f | e1d340ec8ef8 | verbatim |
 | `deploy/rrul-slot/wanctl-rrul-slot.timer` | same | **e4a6115d** | 47bc133d06b9 | verbatim (E) |
 | `deploy/rrul-slot/wanctl-rrul-slot.timer.d/evening-sweeps.conf.example` | evening `OnCalendar=` lines of `deploy/rrul-slot/wanctl-rrul-slot.timer` | 7677720f | — | new (E) |
-| `deploy/rrul-slot/wanctl-rrul-analyze.service` | same | 7677720f | f40f9143ef31 | verbatim |
+| `deploy/rrul-slot/wanctl-rrul-analyze.service` | same | 7677720f | f40f9143ef31 | edited (M) |
 | `deploy/rrul-slot/wanctl-rrul-analyze.timer` | same | 7677720f | 47df5359010c | verbatim |
-| `scripts/capacity-sweep.sh` | same | 7677720f | 649b11fd7106 | edited (K) |
-| `deploy/capacity-sweep/env.example` | same | 7677720f | 89e0a6b0da95 | verbatim |
+| `scripts/capacity-sweep.sh` | same | 7677720f | 649b11fd7106 | edited (K, M) |
+| `deploy/capacity-sweep/env.example` | same | 7677720f | 89e0a6b0da95 | edited (M) |
 | `deploy/capacity-sweep/wanctl-capacity-sweep.service` | same | 7677720f | 2e4b7b167d54 | verbatim |
 | `deploy/capacity-sweep/wanctl-capacity-sweep.timer` | same | 7677720f | 9a36b85137b1 | verbatim |
 | `deploy/monitoring/grafana/network-cake.json` | same | 7677720f | 271ae93cad0b | verbatim |
-| `docs/RRUL_SLOT.md` | same | **13b1cf44** | 4b3ec9fa8a44 | edited (D, K) |
-| `docs/CAPACITY_SWEEP.md` | same | 7677720f | 1bb690f27998 | verbatim |
+| `docs/RRUL_SLOT.md` | same | **13b1cf44** | 4b3ec9fa8a44 | edited (D, K, M) |
+| `docs/CAPACITY_SWEEP.md` | same | 7677720f | 1bb690f27998 | edited (M) |
 | `docs/SILICOM-BYPASS.md` | same | 7677720f | 6a2b68268213 | rewritten (F) |
 | `docs/cake-on-mikrotik.md` | wanctl docs (cited inside) | 7677720f | — | new |
 | `tests/test_cake_metrics_exporter.py` | same | **40c12f4c** | 5f556f2ebd81 | edited (G) |
@@ -63,10 +63,10 @@ the SHA-256 of the source file at the named wanctl commit:
 | `tests/test_cake_autorate_bb_count.py` | same | **40c12f4c** | 7fe11ab7da9c | edited (G, I) |
 | `tests/test_cake_autorate_bridge_cake_stats.py` | same | 7677720f | 2a564754ee56 | edited (G) |
 | `tests/test_cake_autorate_bridge_resources.py` | same | 7677720f | 274bf34e34bd | edited (G) |
-| `tests/test_capacity_sweep.py` | same | 7677720f | f8f594528ee9 | edited (K) |
-| `tests/test_rrul_slot.py` | same | 7677720f | 68ad1a29707e | edited (K) |
+| `tests/test_capacity_sweep.py` | same | 7677720f | f8f594528ee9 | edited (K, M) |
+| `tests/test_rrul_slot.py` | same | 7677720f | 68ad1a29707e | edited (K, M) |
 | `tests/test_rrul_slot_sweep.py` | same | 7677720f | b0b865103b35 | edited (K) |
-| `tests/test_rrul_shadow_analyzer.py` | same | **13b1cf44** | 0115d5614a8e | verbatim (D) |
+| `tests/test_rrul_shadow_analyzer.py` | same | **13b1cf44** | 0115d5614a8e | edited (D, M) |
 | `tests/test_silicom_bypass_cli.py` | same | 7677720f | 71f5510030ae | edited (G) |
 | `tests/__init__.py`, `tests/fixtures/cake-tc/{att,spectrum}.json` | same | 7677720f | 84a3178c97cd, 0ae0c7d31cdb, 75d286691943 | verbatim |
 | `README.md`, `docs/PROVENANCE.md`, `Makefile`, `pyproject.toml`, `.gitignore` | — | — | — | new |
@@ -124,6 +124,18 @@ the SHA-256 of the source file at the named wanctl commit:
   the row is folded once complete. A tail longer than the baseline scan with no line end still starts at the end.
   Regression tests: `test_first_row_still_being_written_at_baseline_is_counted_once` and
   `test_overlong_tail_without_line_end_baselines_at_end` in `tests/test_cake_autorate_summary_fold.py`.
+- **M.** A change made here, not in wanctl: `scripts/capacity-sweep.sh`, `scripts/rrul-slot.sh` and
+  `scripts/rrul_shadow_analyzer.py` had the deployment's two WAN labels and its shaper config path built in. The
+  tested WAN's label is now `CAPACITY_SWEEP_WAN` / `RRUL_SLOT_WAN` (analyzer: `--wan`, default `RRUL_SLOT_WAN`),
+  default `wan1`; the path check's other WANs are `*_OTHER_WANS` (default empty, which skips that half of the check);
+  the shaper config path is `*_SHAPER_CONFIG`, default `/etc/cake-autorate/config.<WAN>.sh`. Labels and the path are
+  validated before use. The path-check reasons became `wan-delta-below-goodput` / `other-wan-rise` (and
+  `telemetry-missing:wan-bytes` / `other-wan-bytes`). The CSVs have no WAN column, so each data dir now belongs to one
+  WAN, recorded in `<data dir>/wan` by the first run; the scripts refuse another WAN, or rows without a record, before
+  any query or load, and the analyzer queries the recorded WAN, refuses a different `--wan`/`RRUL_SLOT_WAN` or
+  unrecorded rows, and names the WAN in its report. An install that used the old built-in labels must set them in its
+  env file and record the WAN of its existing data dirs. Docs, env examples, the analyzer unit's comment and the tests
+  follow.
 
 ## Limitations of the extraction
 
