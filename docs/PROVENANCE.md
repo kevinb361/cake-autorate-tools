@@ -40,15 +40,15 @@ the SHA-256 of the source file at the named wanctl commit:
 | `deploy/systemd/bpctl-silicom.service` | same | 7677720f | b95150ebd349 | verbatim |
 | `deploy/systemd/silicom-bypass-init.service` | same | 7677720f | a6a19d5d4b88 | verbatim |
 | `deploy/systemd/silicom-bypass-watchdog@.service` | same | 7677720f | 9a94d62e2d28 | verbatim |
-| `scripts/rrul-slot.sh` | same | 7677720f | 9d4d71d88596 | verbatim |
-| `scripts/rrul_shadow_analyzer.py` | same | **13b1cf44** | a6134e7dff5f | verbatim (D) |
+| `scripts/rrul-slot.sh` | same | 7677720f | 9d4d71d88596 | edited (K) |
+| `scripts/rrul_shadow_analyzer.py` | same | **13b1cf44** | a6134e7dff5f | edited (D, K) |
 | `deploy/rrul-slot/env.example` | same | 7677720f | c38f71a81c8c | verbatim |
 | `deploy/rrul-slot/wanctl-rrul-slot.service` | same | 7677720f | e1d340ec8ef8 | verbatim |
 | `deploy/rrul-slot/wanctl-rrul-slot.timer` | same | **e4a6115d** | 47bc133d06b9 | verbatim (E) |
 | `deploy/rrul-slot/wanctl-rrul-slot.timer.d/evening-sweeps.conf.example` | evening `OnCalendar=` lines of `deploy/rrul-slot/wanctl-rrul-slot.timer` | 7677720f | — | new (E) |
 | `deploy/rrul-slot/wanctl-rrul-analyze.service` | same | 7677720f | f40f9143ef31 | verbatim |
 | `deploy/rrul-slot/wanctl-rrul-analyze.timer` | same | 7677720f | 47df5359010c | verbatim |
-| `scripts/capacity-sweep.sh` | same | 7677720f | 649b11fd7106 | verbatim |
+| `scripts/capacity-sweep.sh` | same | 7677720f | 649b11fd7106 | edited (K) |
 | `deploy/capacity-sweep/env.example` | same | 7677720f | 89e0a6b0da95 | verbatim |
 | `deploy/capacity-sweep/wanctl-capacity-sweep.service` | same | 7677720f | 2e4b7b167d54 | verbatim |
 | `deploy/capacity-sweep/wanctl-capacity-sweep.timer` | same | 7677720f | 9a36b85137b1 | verbatim |
@@ -62,9 +62,9 @@ the SHA-256 of the source file at the named wanctl commit:
 | `tests/test_cake_autorate_bb_count.py` | same | **40c12f4c** | 7fe11ab7da9c | edited (G, I) |
 | `tests/test_cake_autorate_bridge_cake_stats.py` | same | 7677720f | 2a564754ee56 | edited (G) |
 | `tests/test_cake_autorate_bridge_resources.py` | same | 7677720f | 274bf34e34bd | edited (G) |
-| `tests/test_capacity_sweep.py` | same | 7677720f | f8f594528ee9 | verbatim |
-| `tests/test_rrul_slot.py` | same | 7677720f | 68ad1a29707e | verbatim |
-| `tests/test_rrul_slot_sweep.py` | same | 7677720f | b0b865103b35 | verbatim |
+| `tests/test_capacity_sweep.py` | same | 7677720f | f8f594528ee9 | edited (K) |
+| `tests/test_rrul_slot.py` | same | 7677720f | 68ad1a29707e | edited (K) |
+| `tests/test_rrul_slot_sweep.py` | same | 7677720f | b0b865103b35 | edited (K) |
 | `tests/test_rrul_shadow_analyzer.py` | same | **13b1cf44** | 0115d5614a8e | verbatim (D) |
 | `tests/test_silicom_bypass_cli.py` | same | 7677720f | 71f5510030ae | edited (G) |
 | `tests/__init__.py`, `tests/fixtures/cake-tc/{att,spectrum}.json` | same | 7677720f | 84a3178c97cd, 0ae0c7d31cdb, 75d286691943 | verbatim |
@@ -109,6 +109,13 @@ the SHA-256 of the source file at the named wanctl commit:
   `wan1`. The wanctl-only artifact-test updates had no counterpart here. The `docs/DEPLOYMENT.md` paragraphs became
   `docs/STATE_BRIDGE.md`, which also states that a non-GREEN direction holds the upward baseline update (bridge
   `update_rtt`).
+- **K.** Changes made in this repository, not in wanctl. `tests/test_capacity_sweep.py`: the competing-load check runs
+  the real `pgrep` through a fake that reports only the test's own processes, so load tools elsewhere on the machine
+  cannot decide the result; the expected CSV header constant is named `CSV_HEADER`. `tests/test_rrul_slot.py`: the
+  same competing-load isolation note, and every launch pins `--mode single` so results do not depend on the time of
+  day. `tests/test_rrul_slot_sweep.py`, `scripts/rrul-slot.sh`, `scripts/capacity-sweep.sh` and
+  `scripts/rrul_shadow_analyzer.py`: comments that pointed at private scripts now state the rule itself. No script
+  behavior changed.
 
 ## Limitations of the extraction
 

@@ -6,7 +6,7 @@ read-only max_dl_shaper_rate_kbps grep and emulates wanctl-sweep-cap r2 (hold/re
 test can see what the shaper would be left in. The shaper alias is a reserved .invalid name and the endpoint is
 endpoint.invalid; nothing resolves or connects.
 
-Protocol emulated (wanctl-sweep-cap r2, sha256 65f8b942..., the reviewed copy the advisor installed 2026-10-20):
+Protocol emulated (wanctl-sweep-cap r2, sha256 65f8b942..., the helper version this protocol was written against):
   hold <mbit>  first hold arms a 600 s dead-man restore and writes the hold marker; later holds keep that deadline.
                Freezes the controller and sets the CAKE rate. Exit 0, or 2/3/4/5/6/7 on refusal or failure; 7 (rate
                check failed) leaves the controller frozen.

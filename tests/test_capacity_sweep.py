@@ -30,7 +30,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "scripts/capacity-sweep.sh"
 
-ADVISOR_HEADER = (
+CSV_HEADER = (
     "label,start_utc,local_time,dow,target_mbit,achieved_mbit,retrans,rtt_median_ms,rtt_p95_ms,rtt_p99_ms,"
     "loss_pct,shaped_dl_min,shaped_dl_max,cake_dl_peak_delay_ms,max_dl_config_kbps"
 )
@@ -354,7 +354,7 @@ def test_complete_sweep_appends_rows_and_textfile(tmp_path: Path, env: dict[str,
     assert "status=complete" in _result(tmp_path)
 
     rows = _csv_rows(tmp_path)
-    assert rows[0] == ADVISOR_HEADER
+    assert rows[0] == CSV_HEADER
     assert len(rows) == 3
     for row, rate in zip(rows[1:], ("400", "500"), strict=True):
         fields = row.split(",")
@@ -374,7 +374,7 @@ def test_complete_sweep_appends_rows_and_textfile(tmp_path: Path, env: dict[str,
     # a second run appends rows under the same single header
     assert _run(tmp_path, env).returncode == 0
     rows = _csv_rows(tmp_path)
-    assert rows.count(ADVISOR_HEADER) == 1 and len(rows) == 5
+    assert rows.count(CSV_HEADER) == 1 and len(rows) == 5
 
 
 def test_unwritable_textfile_fails_an_otherwise_good_run(

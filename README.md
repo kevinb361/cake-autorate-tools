@@ -92,8 +92,8 @@ sudo systemctl enable --now cake-metrics-exporter.service
 curl -s http://127.0.0.1:9103/metrics | grep -E '^cake_(state_up|rtt_delta_ms)'
 ```
 
-`cake_state_up 1` for each WAN means the exporter can read the bridge's state. `0` usually means the IDs in the
-bridge env file do not match the exporter's account.
+A line such as `cake_state_up{wan="wan1"} 1` for each WAN means the exporter can read the bridge's state. A value of
+`0` usually means the IDs in the bridge env file do not match the exporter's account.
 
 **5. Scrape it and import the dashboard.** The exporter listens on loopback port 9103. For a Prometheus on the same
 host:

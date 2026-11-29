@@ -92,9 +92,9 @@ MAX_LOAD_SEC=360       # actual load per run, omit periods included
 IDLE_DL_MBIT=20        # idle gate: Spectrum DL and UL below these for the last 2 minutes
 IDLE_UL_MBIT=3
 FLOOR_MBIT=100         # cake-autorate Spectrum DL floor
-KNEE_LOSS_PCT=20       # knee: step loss > 20% or median > idle + 150 ms (advisor sweep.sh)
+KNEE_LOSS_PCT=20       # knee: a step stops the sweep when its loss > 20% or its median > idle + KNEE_MS
 KNEE_MS=150
-BREACH_LOSS_PCT=30     # sustained breach: 3 consecutive checks of the last 10 pings (advisor run-test.sh, 2026-10-20)
+BREACH_LOSS_PCT=30     # sustained breach: 3 consecutive checks of the last 10 pings with loss >= 30% or median > idle + BREACH_MS
 BREACH_MS=250
 BREACH_CHECKS=3
 

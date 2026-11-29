@@ -107,7 +107,7 @@ LENGTH=60              # flent -l: load seconds; flent adds about 5 s of pings b
 FLENT_WALL=$((LENGTH + 40))
 IDLE_DL_MBIT=20        # idle gate: Spectrum DL and UL below these for the last 2 minutes
 IDLE_UL_MBIT=3
-BREACH_LOSS_PCT=30     # sustained breach: 3 consecutive checks of the last 10 pings (advisor run-test.sh, 2026-10-20)
+BREACH_LOSS_PCT=30     # sustained breach: 3 consecutive checks of the last 10 pings with loss >= 30% or median > idle + BREACH_MS
 BREACH_MS=250
 BREACH_CHECKS=3
 SLOT_WINDOW_MIN=10     # auto mode: a start up to this many minutes after a sweep slot counts as that slot

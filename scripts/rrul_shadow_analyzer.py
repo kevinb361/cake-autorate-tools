@@ -91,7 +91,7 @@ V2_EXTRA = [
 ]
 V2_COLUMNS = V1_COLUMNS + V2_EXTRA
 
-# Passive evidence: 5-minute aggregates of the controller's 15 s metrics (advisor hourly.py, 2026-10-22).
+# Passive evidence: 5-minute aggregates of the controller's 15 s metrics.
 W = 'wan="spectrum"'
 D = 'wan="spectrum",direction="download"'
 PASSIVE_QUERIES = {
