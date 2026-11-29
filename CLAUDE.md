@@ -1,27 +1,43 @@
 # cake-autorate-tools
 
-Small helpers and measurement tools that run around [cake-autorate](https://github.com/lynxthecat/cake-autorate) on a Linux CAKE shaper: a state bridge (log tail → per-WAN state JSON, SQLite metrics, `/health`), a read-only Prometheus exporter, Silicom bypass-NIC tools, an RRUL measurement slot runner with a shadow analyzer, and a capacity sweep. Extracted from the retired wanctl controller. None of them shapes traffic. See `README.md` and `PROVENANCE.md`.
+Companion tools for [cake-autorate](https://github.com/lynxthecat/cake-autorate) on a Linux CAKE shaper: a state
+bridge (cake-autorate log → per-WAN state JSON, SQLite metrics, `/health`), a read-only Prometheus exporter and
+Grafana dashboard, RRUL and capacity measurement tools, and Silicom bypass-NIC tools. `README.md` is the user guide;
+`docs/PROVENANCE.md` records where each file came from.
 
 ## Safety
 
-- The remote is on GitHub: treat the repo as publishable. No internal IPs, hostnames, private paths or credentials in tracked files. Use documentation addresses and placeholders, as the tests do.
-- The deployed tools run real load or control live interfaces (bridge and Silicom tools as root on the shaper; `rrul-slot` and `capacity-sweep` generate traffic from a measurement host). Installing files changes nothing, but `systemctl enable --now` does. Do not install, enable or run these tools as part of a code or docs change; WAN and shaper changes are production-critical and need explicit approval and a rollback.
-- Only one measurement tool may generate load at a time. `capacity-sweep` and `rrul-slot` run `pgrep -a -f` for `flent`/`netperf`, a client-mode `iperf3` (`-c`) and `irtt client` (`competing_load()` in each script), and refuse to start with exit 75 when any is running. If the `pgrep` check itself errors, that is a separate failed-check outcome and must not be read as "no competing load". This is deliberate. `fping` is not in the pattern.
+- This repository is public. No internal addresses, host names, private paths or credentials in tracked files; use
+  documentation addresses (RFC 5737) and placeholders, as the tests do.
+- The installed tools act on real systems: the bridge and Silicom tools run as root on the shaper, `rrul-slot` and the
+  capacity sweep generate load from a measurement host, and `rrul-slot`'s sweep mode changes the shaper's download cap
+  through a separately installed helper. Installing files changes nothing; `systemctl enable --now` does. Never
+  install, enable or run them as part of a code or docs change. WAN and shaper changes are production-critical: they
+  need explicit approval and a rollback plan first.
+- Only one measurement tool may generate load at a time. `capacity-sweep.sh` and `rrul-slot.sh` look for
+  `flent`/`netperf`, a client-mode `iperf3` (`-c`) and `irtt client` with `pgrep -a -f` (`competing_load()` in each
+  script) and refuse to start, exit 75, when any is running. A failed `pgrep` check is its own failure outcome, never
+  "no competing load". `fping` is deliberately not in the pattern.
 - Installed command and unit names keep their `wanctl-` prefixes; renaming them is a separate decision.
-- `rrul-slot` sweep mode needs a shaper-side helper (`wanctl-sweep-cap`) that this repo does not ship.
 
 ## Commands
 
-From `Makefile`:
+- `make lint`: `ruff check` and `shellcheck --severity=error` on the scripts.
+- `make test`: `python3 -m pytest tests/ -q`, in parallel with `-n auto --dist=loadfile` when pytest-xdist is
+  installed.
+- `make ci`: lint, then test.
 
-- `make lint` — `ruff check` plus `shellcheck --severity=error` on the shell scripts. Run on 2026-11-25 in a task worktree: ruff printed "All checks passed" and shellcheck printed nothing, but the exit code was not captured (UNKNOWN).
-- `make test` — `python3 -m pytest tests/ -q` (with xdist: `-n auto --dist=loadfile`). The measurement, network and service tools (`iperf3`, `fping`, `prom-ro`, `ssh`) are fakes; the tests still run real host utilities, including `pgrep` (`HOST_TOOLS` in `tests/test_capacity_sweep.py`), so the result depends on the host's process table. **On this host it currently fails.** See the Test status line below.
-- `make ci` — lint then test.
-
-Test status (2026-11-25, task worktree on the dev host): full `make test` gave 26 failed, 241 passed; `tests/test_capacity_sweep.py` alone gave the same 26 failed (24 passed), so every failure is in that module. These are pytest failures, not skips. For the one failure inspected, the sweep script under test exited 75 ("competing-load") because `irtt client` processes were already running on the host; the cause was not diagnosed for the other 25. `make lint` printed "All checks passed" but its exit code was not captured (UNKNOWN), and a run of the other test modules was cut off by a timeout (UNKNOWN). Re-run on a host with no other load tools before treating the failures as real defects.
+The tests are synthetic. `iperf3`, `fping`, `ssh`, `flent` and the Prometheus query command are fakes on a private
+`PATH`; no network traffic is generated and no service is touched. The competing-load checks run the real `pgrep`
+through a fake that reports only processes the test itself started, so other load tools on the machine do not affect
+the result. `rrul-slot` tests pin `--mode single`; sweep mode has its own tests.
 
 ## Layout
 
-- `deploy/scripts/` (state bridge, metrics exporter), `deploy/systemd/`, `deploy/monitoring/grafana/` (dashboard), `deploy/rrul-slot/` and `deploy/capacity-sweep/` (user units and env examples, "proposals").
-- `scripts/` — `rrul-slot.sh`, `rrul_shadow_analyzer.py`, `capacity-sweep.sh`, Silicom bypass scripts. `docs/` — per-tool docs. `tests/` — pytest.
-- Python 3.11+, stdlib only for the tools; ruff line length 120.
+- `deploy/scripts/`: state bridge and metrics exporter, plus env examples. `deploy/systemd/`: units.
+  `deploy/monitoring/grafana/`: dashboard. `deploy/rrul-slot/`, `deploy/capacity-sweep/`: example `--user` units and
+  env files.
+- `scripts/`: `rrul-slot.sh`, `rrul_shadow_analyzer.py`, `capacity-sweep.sh`, `cake-autorate-bb-count.py` and the
+  Silicom bypass scripts.
+- `docs/`: per-tool docs and `PROVENANCE.md`. `tests/`: pytest.
+- Python 3.11+, standard library only for the tools; ruff line length 120.

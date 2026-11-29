@@ -4,9 +4,9 @@ Companion tools for [cake-autorate](https://github.com/lynxthecat/cake-autorate)
 dashboard for your CAKE shaper, plus tools to measure bufferbloat and capacity on your link.
 
 They are for people who already run cake-autorate on a Linux box with CAKE (`sch_cake`); cake-autorate does the
-shaping. The bridge, exporter, dashboard and analyzer only read. rrul-slot and the capacity sweep put test load on
-your link, and rrul-slot's optional sweep mode also changes CAKE's download cap on the shaper, through a helper you
-install separately (see [Requirements](#requirements)).
+shaping. The bridge, exporter, dashboard and analyzer observe it and never change rates. rrul-slot and the capacity
+sweep put test load on your link, and rrul-slot's optional sweep mode also changes CAKE's download cap on the shaper,
+through a helper you install separately (see [Requirements](#requirements)).
 
 ## Tools
 
@@ -196,7 +196,7 @@ module's tests on one worker; the capacity-sweep tests must not run concurrently
 
 These tools were extracted from [wanctl](https://github.com/kevinb361/wanctl), an adaptive CAKE controller for MikroTik
 RouterOS and later Linux, now archived. Once cake-autorate took over live rate control, these were the pieces still
-in use or kept for measurement. [PROVENANCE.md](PROVENANCE.md) lists the source commit and checksum of every file,
+in use or kept for measurement. [docs/PROVENANCE.md](docs/PROVENANCE.md) lists the source commit and checksum of every file,
 says which were copied verbatim and which were edited, and lists the limits of the extraction.
 
 ## License

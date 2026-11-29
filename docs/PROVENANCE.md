@@ -68,7 +68,8 @@ the SHA-256 of the source file at the named wanctl commit:
 | `tests/test_rrul_shadow_analyzer.py` | same | **13b1cf44** | 0115d5614a8e | verbatim (D) |
 | `tests/test_silicom_bypass_cli.py` | same | 7677720f | 71f5510030ae | edited (G) |
 | `tests/__init__.py`, `tests/fixtures/cake-tc/{att,spectrum}.json` | same | 7677720f | 84a3178c97cd, 0ae0c7d31cdb, 75d286691943 | verbatim |
-| `README.md`, `PROVENANCE.md`, `Makefile`, `pyproject.toml`, `.gitignore` | — | — | — | new |
+| `README.md`, `docs/PROVENANCE.md`, `Makefile`, `pyproject.toml`, `.gitignore` | — | — | — | new |
+| `CLAUDE.md`, `AGENTS.md` (symlink to `CLAUDE.md`) | — | — | — | new (contributor guidance) |
 
 ## Edits
 
