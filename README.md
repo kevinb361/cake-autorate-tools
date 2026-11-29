@@ -12,7 +12,7 @@ install separately (see [Requirements](#requirements)).
 
 | Tool | What it does | Runs on |
 |---|---|---|
-| [State bridge](#quick-start-exporter-and-dashboard) (`deploy/scripts/cake-autorate-state-bridge`) | Follows cake-autorate's log and writes per-WAN state JSON, a SQLite metrics database and a `/health` endpoint | shaper, as root |
+| [State bridge](#quick-start-exporter-and-dashboard) (`deploy/scripts/cake-autorate-state-bridge`) | Follows cake-autorate's log and writes per-WAN state JSON, a SQLite metrics database and a `/health` endpoint. See [docs/STATE_BRIDGE.md](docs/STATE_BRIDGE.md) for how it reports load condition and freshness | shaper, as root |
 | [Metrics exporter](#quick-start-exporter-and-dashboard) (`deploy/scripts/cake-metrics-exporter`) | Read-only Prometheus exporter over the bridge's state: shaped rate, RTT rise over baseline, per-tin delay, backlog, drops and ECN marks, plus [per-tick delay histograms and bufferbloat event counters](docs/SUMMARY_FOLD.md) | shaper, unprivileged |
 | Grafana dashboard (`deploy/monitoring/grafana/network-cake.json`) | Eight panels over the exporter's metrics | Grafana |
 | [Bufferbloat parity counter](docs/SUMMARY_FOLD.md#parity-check) (`scripts/cake-autorate-bb-count.py`) | Counts SUMMARY ticks and bufferbloat events in captured cake-autorate logs for a time window, to check the exporter's counters. Read-only | anywhere with the logs |

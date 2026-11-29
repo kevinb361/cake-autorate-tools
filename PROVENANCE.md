@@ -13,6 +13,7 @@ the SHA-256 of the source file at the named wanctl commit:
 - `40c12f4c` is a later wanctl commit, `40c12f4c37fd4d0a08f144fcc2bf1d87c94ddcb9` ("fold every SUMMARY tick into
   durable bridge counters"). The bridge, the exporter and their tests were updated to it after the first extraction,
   and the bufferbloat parity counter came with it (edit I).
+- `70b48eed` is the last wanctl bridge commit (`40c12f4c` → `da136595` → `70b48eed`), the source of edit J.
 
 "verbatim" means byte-identical to the source. "edited" means changed after extraction; the change is described below.
 
@@ -20,7 +21,9 @@ the SHA-256 of the source file at the named wanctl commit:
 |---|---|---|---|---|
 | `LICENSE` | `LICENSE` | 7677720f | c23aa671e740 | verbatim |
 | `deploy/scripts/cake-metrics-exporter` | same | **40c12f4c** | 066d3a60bc47 | edited (I) |
-| `deploy/scripts/cake-autorate-state-bridge` | `deploy/scripts/cake-autorate-spectrum-state-bridge` | **40c12f4c** | 61e7589b2b37 | edited (A, I) |
+| `deploy/scripts/cake-autorate-state-bridge` | `deploy/scripts/cake-autorate-spectrum-state-bridge` | **70b48eed** | c3fe6a32a3e0 | edited (A, I, J) |
+| `tests/test_cake_autorate_bridge_condition.py` | same | **70b48eed** | a43ea57b30fa | edited (G, J) |
+| `docs/STATE_BRIDGE.md` | condition and freshness paragraphs of `docs/DEPLOYMENT.md` | **70b48eed** | — | new (J) |
 | `scripts/cake-autorate-bb-count.py` | same | **40c12f4c** | acb80b6c2573 | verbatim (I) |
 | `docs/SUMMARY_FOLD.md` | "Per-tick SUMMARY fold" section of `docs/DEPLOYMENT.md` | **40c12f4c** | — | new (I) |
 | `scripts/wanctl-bpctl-watchdog-petter` | same | 7677720f | f0423eb77b93 | verbatim |
@@ -98,6 +101,13 @@ the SHA-256 of the source file at the named wanctl commit:
   fold tests run the single generic bridge under the WAN names `wan1` and `wan2` instead of the two site bridges, and
   the one-shot test sets test-only interface names. The parity-counter test points at the generic bridge. The docs
   section became `docs/SUMMARY_FOLD.md`, with example queries and the parity-check command added.
+- **J.** Two later wanctl bridge fixes, `da136595` (any `*_bb` condition is YELLOW, never GREEN; the raw condition is
+  kept as `dl_condition`/`ul_condition`) and `70b48eed` (`/health` reports the load row's own age and whether this
+  poll's RTT probe succeeded). The bridge is byte-identical to the 70b48eed source except edit A's comment line. Their
+  test file runs the single generic bridge under the WAN names `wan1` and `wan2` and points the exporter check at
+  `wan1`. The wanctl-only artifact-test updates had no counterpart here. The `docs/DEPLOYMENT.md` paragraphs became
+  `docs/STATE_BRIDGE.md`, which also states that a non-GREEN direction holds the upward baseline update (bridge
+  `update_rtt`).
 
 ## Limitations of the extraction
 

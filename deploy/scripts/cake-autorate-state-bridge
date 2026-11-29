@@ -275,22 +275,41 @@ _LOG_OFFSET = 0
 _LOG_PARTIAL = b""
 _LOG_ANCHOR = b""
 _LATEST_PARSED_ROW: tuple[int, int, str, str] | None = None
+# cake-autorate's own LOG_TIMESTAMP of _LATEST_PARSED_ROW (epoch seconds), or None if
+# unusable. The cached row is re-served while the log does not grow, so this, not the
+# state-file age, is what tells a consumer how old the load condition really is.
+_LATEST_PARSED_AT: float | None = None
 
 
-def _latest_from_lines(lines: list[str]) -> tuple[int, int, str, str] | None:
+def _row_timestamp(parts: list[str]) -> float | None:
+    """LOG_TIMESTAMP (field 2, epoch seconds) of a LOAD/SUMMARY row, if usable."""
+    try:
+        value = float(parts[2])
+    except (IndexError, ValueError):
+        return None
+    if value != value or value in (float("inf"), float("-inf")) or value <= 0:
+        return None
+    return value
+
+
+def _latest_from_lines(
+    lines: list[str],
+) -> tuple[tuple[int, int, str, str] | None, float | None]:
     for line in reversed(lines):
         match = LINE_RE.match(line)
         if not match:
             continue
-        parsed = rates_from_row(match.group(1), [part.strip() for part in line.split(";")])
+        parts = [part.strip() for part in line.split(";")]
+        parsed = rates_from_row(match.group(1), parts)
         if parsed:
-            return parsed
-    return None
+            return parsed, _row_timestamp(parts)
+    return None, None
 
 
 def latest_parsed_row() -> tuple[int, int, str, str] | None:
     """Return the latest summary while reading only bytes appended since the last poll."""
-    global _LATEST_PARSED_ROW, _LOG_ANCHOR, _LOG_IDENTITY, _LOG_OFFSET, _LOG_PARTIAL
+    global _LATEST_PARSED_ROW, _LATEST_PARSED_AT
+    global _LOG_ANCHOR, _LOG_IDENTITY, _LOG_OFFSET, _LOG_PARTIAL
     try:
         with LOG.open("rb") as f:
             stat = os.fstat(f.fileno())
@@ -304,6 +323,7 @@ def latest_parsed_row() -> tuple[int, int, str, str] | None:
                 scan_size = min(4_096, stat.st_size - scan_limit)
                 data = b""
                 parsed = None
+                parsed_at = None
                 while True:
                     scan_start = max(scan_limit, stat.st_size - scan_size)
                     if scan_start > 0:
@@ -316,7 +336,7 @@ def latest_parsed_row() -> tuple[int, int, str, str] | None:
                     lines = data.decode("utf-8", "replace").splitlines()
                     if not starts_at_boundary and lines:
                         lines = lines[1:]
-                    parsed = _latest_from_lines(lines)
+                    parsed, parsed_at = _latest_from_lines(lines)
                     if parsed is not None or len(data) >= stat.st_size - scan_limit:
                         break
                     scan_size = min(stat.st_size - scan_limit, scan_size * 4)
@@ -325,6 +345,7 @@ def latest_parsed_row() -> tuple[int, int, str, str] | None:
                 _LOG_PARTIAL = b""
                 _LOG_ANCHOR = data[-128:]
                 _LATEST_PARSED_ROW = parsed
+                _LATEST_PARSED_AT = parsed_at
                 return _LATEST_PARSED_ROW
             if stat.st_size == _LOG_OFFSET:
                 return _LATEST_PARSED_ROW
@@ -344,9 +365,10 @@ def latest_parsed_row() -> tuple[int, int, str, str] | None:
             _LOG_PARTIAL = data
             return _LATEST_PARSED_ROW
         complete, _LOG_PARTIAL = data[: split_at + 1], data[split_at + 1 :]
-    parsed = _latest_from_lines(complete.decode("utf-8", "replace").splitlines())
+    parsed, parsed_at = _latest_from_lines(complete.decode("utf-8", "replace").splitlines())
     if parsed is not None:
         _LATEST_PARSED_ROW = parsed
+        _LATEST_PARSED_AT = parsed_at
     return _LATEST_PARSED_ROW
 
 
@@ -892,13 +914,45 @@ def write_metrics(state: dict) -> None:
             raise  # non-lock error or max retries exceeded
 
 
+CONDITION_MAX_CHARS = 32
+
+
 def status_to_state(status: str) -> str:
+    """Map a cake-autorate load condition (e.g. dl_low, dl_high_bb) to a zone.
+
+    Bufferbloat ("_bb") is checked first: it is never GREEN, at any load level.
+    Otherwise idle/low load is GREEN and high or unrecognised load is YELLOW.
+    """
     normalized = status.lower()
+    if "_bb" in normalized or "bufferbloat" in normalized:
+        return "YELLOW"
     if "idle" in normalized or "low" in normalized:
         return "GREEN"
-    if "bufferbloat" in normalized or "high" in normalized:
-        return "YELLOW"
     return "YELLOW"
+
+
+def load_condition(status: str) -> str:
+    """Raw cake-autorate condition, bounded, so /health can tell busy from bufferbloat."""
+    return str(status).strip()[:CONDITION_MAX_CHARS]
+
+
+# A row stamped further in the future than this is treated as unknown age.
+CONDITION_FUTURE_TOLERANCE_SECONDS = 5.0
+
+
+def congestion_for_health(congestion: dict) -> dict:
+    """Congestion as stored, plus condition_age_sec: seconds since the load row's own
+    LOG_TIMESTAMP (None when unknown). The state file is rewritten every poll even when
+    the cake-autorate log has stopped, so its age says nothing about the condition."""
+    out = dict(congestion)
+    condition_at = congestion.get("condition_at")
+    age = None
+    if isinstance(condition_at, (int, float)) and not isinstance(condition_at, bool):
+        delta = time.time() - float(condition_at)
+        if delta >= -CONDITION_FUTURE_TOLERANCE_SECONDS:
+            age = round(max(0.0, delta), 3)
+    out["condition_age_sec"] = age
+    return out
 
 
 def build_state(parsed: tuple[int, int, str, str], green_streak: int) -> tuple[dict, int]:
@@ -935,6 +989,8 @@ def build_state(parsed: tuple[int, int, str, str], green_streak: int) -> tuple[d
             "ewma": {"baseline_rtt": baseline, "load_rtt": load},
             "measurement": {
                 "backend": rtt_backend,
+                # True only when this poll measured RTT; a failed probe carries the old value.
+                "rtt_ok": rtt_backend is not None,
                 "source_ip": PING_SOURCE_IP or None,
                 "hosts": PING_HOSTS,
             },
@@ -946,7 +1002,13 @@ def build_state(parsed: tuple[int, int, str, str], green_streak: int) -> tuple[d
                 "directions": {"download": dl_stats, "upload": ul_stats},
             },
             "timestamp": datetime.now().isoformat(),
-            "congestion": {"dl_state": dl_state, "ul_state": ul_state},
+            "congestion": {
+                "dl_state": dl_state,
+                "ul_state": ul_state,
+                "dl_condition": load_condition(dl_status),
+                "ul_condition": load_condition(ul_status),
+                "condition_at": _LATEST_PARSED_AT,
+            },
             "source": "cake-autorate-state-bridge",
         },
         next_green_streak,
@@ -1016,6 +1078,7 @@ def health_payload() -> dict:
                     "staleness_sec": age,
                     "producer": "cake-autorate-bridge",
                     "backend": backend if isinstance(backend, str) else None,
+                    "rtt_ok": measurement.get("rtt_ok") is True,
                     "source_ip": source_ip if isinstance(source_ip, str) else None,
                 },
                 "irtt": {"available": False},
@@ -1037,7 +1100,7 @@ def health_payload() -> dict:
                     if isinstance(ul_rate, (int, float))
                     else "?",
                 },
-                "congestion": congestion,
+                "congestion": congestion_for_health(congestion),
                 "last_applied": last_applied,
             }
         ],
