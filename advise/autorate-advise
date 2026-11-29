@@ -6,7 +6,8 @@
 # It never changes anything on the router, sends no traffic and uses no network.
 # Design: DESIGN-r6 (observations only). See advise/README.md.
 #
-# POSIX sh + POSIX awk (BusyBox, mawk, gawk). Build slice 1: check, report FILE...
+# POSIX sh + POSIX awk (BusyBox, mawk, gawk). Version 1: check and report FILE... There is no
+# background collector: a host benchmark exceeded the CPU budget set beforehand (see advise/README.md).
 set -u
 LC_ALL=C
 export LC_ALL
@@ -809,7 +810,7 @@ cmd_report() {
 			shift 2
 			;;
 		--emit-rows) emit_rows=1; shift ;;
-		--data) die "report --data needs the collector, which is not part of this build" ;;
+		--data) die "there is no collector in this version; give log files instead (see advise/README.md)" ;;
 		--) shift; break ;;
 		-*) die "unknown option: $1" ;;
 		*) break ;;
@@ -949,7 +950,8 @@ cmd_check() {
 	else
 		echo "current log: not readable here ($log)"
 	fi
-	echo "collect: not part of this build; use: autorate-advise report <log files>"
+	echo "history: there is no background collector (a host benchmark exceeded its CPU budget; see README);"
+	echo "  keep cake-autorate log exports and run: autorate-advise report <log files>"
 }
 
 case ${1:-} in

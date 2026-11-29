@@ -17,8 +17,22 @@ awk's maths functions, which some BusyBox builds leave out.
 
 ## Status
 
-This is build slice 1: `check` and the offline `report FILE…`. A background collector (`collect`, for weeks of
-history) is designed but not built yet. It will only be offered if it proves light enough for small routers.
+Version 1 has two commands: `check` and the offline `report FILE…`. **There is no background collector.** One was
+designed: a cron job reading new log lines every 5 minutes, for weeks of history. It was dropped because a benchmark
+on a fast x86 host already went over a CPU budget set beforehand. Performance on a router was not measured.
+
+**The budget:** at most 0.6 s of CPU per 5-minute batch. That is a fifth of a 3 s budget, leaving room for router CPUs,
+which are slower by an unknown factor.
+
+**The measurement:** BusyBox `sh` and `awk` on the host, limited to 10 % of one CPU and 64 MiB, used 1.09 s of CPU for
+a 5-minute batch of logs at cake-autorate's default rate. That is about 1.3 s per MB of log, or 12 s per hour of
+logging. The other two limits were met:
+
+- memory: the largest single process peaked at about 13.2 MiB;
+- stored data: about 88 KB a day, estimated from one synthetic hour.
+
+For weeks of history, keep cake-autorate's log exports (`log_file_export`) and run `report` on them when you want. That
+way the cost falls only when you choose to run it.
 
 ## 1. Turn on the logging it needs
 
