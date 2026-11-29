@@ -26,6 +26,7 @@ the SHA-256 of the source file at the named wanctl commit:
 | `docs/STATE_BRIDGE.md` | condition and freshness paragraphs of `docs/DEPLOYMENT.md` | **70b48eed** | — | new (J) |
 | `scripts/cake-autorate-bb-count.py` | same | **40c12f4c** | acb80b6c2573 | verbatim (I) |
 | `docs/SUMMARY_FOLD.md` | "Per-tick SUMMARY fold" section of `docs/DEPLOYMENT.md` | **40c12f4c** | — | new (I) |
+| `docs/CABLE_SQM_NOTES.md` | lessons drawn from `docs/CABLE_TUNING.md` and later measurements (cited inside) | — | — | new |
 | `scripts/wanctl-bpctl-watchdog-petter` | same | 7677720f | f0423eb77b93 | verbatim |
 | `scripts/wanctl-bpctl-watchdog-bypass` | same | 7677720f | cd9001ce2c6c | verbatim |
 | `deploy/systemd/wanctl-bpctl-init` | same (not `scripts/wanctl-bpctl-init`) | 7677720f | c832651bd471 | verbatim |

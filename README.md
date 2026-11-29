@@ -22,7 +22,8 @@ through a helper you install separately (see [Requirements](#requirements)).
 | [Silicom bypass tools](docs/SILICOM-BYPASS.md) (`scripts/silicom-bypass`, `scripts/wanctl-bpctl-watchdog-*`, `deploy/systemd/wanctl-bpctl-init`) | Init, operator CLI and fail-open watchdog for a Silicom bypass NIC in front of an inline shaper | shaper, as root |
 
 For CAKE on MikroTik RouterOS, and why a Linux shaper may suit you better, see
-[docs/cake-on-mikrotik.md](docs/cake-on-mikrotik.md).
+[docs/cake-on-mikrotik.md](docs/cake-on-mikrotik.md). For lessons from tuning CAKE and cake-autorate on a cable
+(DOCSIS) link, see [docs/CABLE_SQM_NOTES.md](docs/CABLE_SQM_NOTES.md).
 
 ## Quick start: exporter and dashboard
 
