@@ -10,14 +10,19 @@ the SHA-256 of the source file at the named wanctl commit:
     extraction;
   - the analyzer's test and `docs/RRUL_SLOT.md` were taken from 13b1cf44 to stay compatible with that analyzer. They
     are not installed files and were not observed running.
+- `40c12f4c` is a later wanctl commit, `40c12f4c37fd4d0a08f144fcc2bf1d87c94ddcb9` ("fold every SUMMARY tick into
+  durable bridge counters"). The bridge, the exporter and their tests were updated to it after the first extraction,
+  and the bufferbloat parity counter came with it (edit I).
 
 "verbatim" means byte-identical to the source. "edited" means changed after extraction; the change is described below.
 
 | File | wanctl source | Commit | Source sha256 | Status |
 |---|---|---|---|---|
 | `LICENSE` | `LICENSE` | 7677720f | c23aa671e740 | verbatim |
-| `deploy/scripts/cake-metrics-exporter` | same | 7677720f | cd1be851e7e9 | verbatim |
-| `deploy/scripts/cake-autorate-state-bridge` | `deploy/scripts/cake-autorate-spectrum-state-bridge` | 7677720f | 86f52be431f0 | edited (A) |
+| `deploy/scripts/cake-metrics-exporter` | same | **40c12f4c** | 066d3a60bc47 | edited (I) |
+| `deploy/scripts/cake-autorate-state-bridge` | `deploy/scripts/cake-autorate-spectrum-state-bridge` | **40c12f4c** | 61e7589b2b37 | edited (A, I) |
+| `scripts/cake-autorate-bb-count.py` | same | **40c12f4c** | acb80b6c2573 | verbatim (I) |
+| `docs/SUMMARY_FOLD.md` | "Per-tick SUMMARY fold" section of `docs/DEPLOYMENT.md` | **40c12f4c** | — | new (I) |
 | `scripts/wanctl-bpctl-watchdog-petter` | same | 7677720f | f0423eb77b93 | verbatim |
 | `scripts/wanctl-bpctl-watchdog-bypass` | same | 7677720f | cd9001ce2c6c | verbatim |
 | `deploy/systemd/wanctl-bpctl-init` | same (not `scripts/wanctl-bpctl-init`) | 7677720f | c832651bd471 | verbatim |
@@ -49,7 +54,9 @@ the SHA-256 of the source file at the named wanctl commit:
 | `docs/CAPACITY_SWEEP.md` | same | 7677720f | 1bb690f27998 | verbatim |
 | `docs/SILICOM-BYPASS.md` | same | 7677720f | 6a2b68268213 | rewritten (F) |
 | `docs/cake-on-mikrotik.md` | wanctl docs (cited inside) | 7677720f | — | new |
-| `tests/test_cake_metrics_exporter.py` | same | 7677720f | 7de3619314c6 | edited (G) |
+| `tests/test_cake_metrics_exporter.py` | same | **40c12f4c** | 5f556f2ebd81 | edited (G) |
+| `tests/test_cake_autorate_summary_fold.py` | same | **40c12f4c** | d065b090b4d4 | edited (G, I) |
+| `tests/test_cake_autorate_bb_count.py` | same | **40c12f4c** | 7fe11ab7da9c | edited (G, I) |
 | `tests/test_cake_autorate_bridge_cake_stats.py` | same | 7677720f | 2a564754ee56 | edited (G) |
 | `tests/test_cake_autorate_bridge_resources.py` | same | 7677720f | 274bf34e34bd | edited (G) |
 | `tests/test_capacity_sweep.py` | same | 7677720f | f8f594528ee9 | verbatim |
@@ -85,6 +92,12 @@ the SHA-256 of the source file at the named wanctl commit:
 - **H.** A new offline test checks two things. First, the bridge writes its state file mode 0600 and chowns it to the
   configured `WANCTL_STATE_UID`/`GID` before the atomic replace (with `os.chown` mocked). Second, the README prepares
   the exporter account before the first unit starts.
+- **I.** The per-tick SUMMARY fold (wanctl 40c12f4c). The bridge's fold code and main-loop change are byte-identical
+  to the source; only edit A's comment line differs. The exporter is the source except one line: the source's
+  `stats_ok =isinstance(...)` keeps its space (`stats_ok = isinstance(...)`), as in 7677720f; no behavior differs. The
+  fold tests run the single generic bridge under the WAN names `wan1` and `wan2` instead of the two site bridges, and
+  the one-shot test sets test-only interface names. The parity-counter test points at the generic bridge. The docs
+  section became `docs/SUMMARY_FOLD.md`, with example queries and the parity-check command added.
 
 ## Limitations of the extraction
 

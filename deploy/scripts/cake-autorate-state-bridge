@@ -350,6 +350,303 @@ def latest_parsed_row() -> tuple[int, int, str, str] | None:
     return _LATEST_PARSED_ROW
 
 
+# --- Per-tick SUMMARY fold ---------------------------------------------------
+# cake-autorate writes one SUMMARY row per tick (~20 Hz). The state above keeps only
+# the latest row, so a delay spike or bufferbloat episode shorter than a scrape
+# interval never reaches Prometheus. The fold reads every complete SUMMARY row
+# exactly once, in log order, with its own byte offset (latest_parsed_row is
+# untouched), and keeps cumulative counters under "summary_fold" in the state JSON.
+# They therefore survive bridge restarts, and the exporter can serve them as
+# histograms and counters.
+#
+# SUMMARY fields, 0-based after splitting on ";" (cake-autorate SUMMARY_HEADER):
+#   0 SUMMARY 1 LOG_DATETIME 2 LOG_TIMESTAMP 3 DL_ACHIEVED_RATE_KBPS
+#   4 UL_ACHIEVED_RATE_KBPS 5 DL_SUM_DELAYS 6 UL_SUM_DELAYS 7 DL_AVG_OWD_DELTA_US
+#   8 UL_AVG_OWD_DELTA_US 9 DL_LOAD_CONDITION 10 UL_LOAD_CONDITION
+#   11 CAKE_DL_RATE_KBPS 12 CAKE_UL_RATE_KBPS
+# With an RTT pinger (the deployed configuration) the two OWD deltas carry the same
+# round-trip-derived value. They are folded per direction for symmetry with the
+# load conditions, but they are NOT independent one-way measurements.
+#
+# A bufferbloat event is a SUMMARY row whose condition for that direction ends in
+# "_bb" while the previous folded row's condition did not (or no previous row).
+# Bytes the fold could not read (log truncated, rotated twice, backlog over the read
+# bound) are never guessed: the fold restarts at a known point and counts a gap
+# under a fixed reason, so a parity check can tell when its window is incomplete.
+
+FOLD_KEY = "summary_fold"
+FOLD_SCHEMA = 1
+FOLD_ENABLED = os.environ.get("CAKE_AUTORATE_BRIDGE_FOLD", "1") not in {"0", "false", "False", "no"}
+FOLD_MAX_READ_BYTES = int(
+    os.environ.get("CAKE_AUTORATE_BRIDGE_FOLD_MAX_READ_BYTES", str(16 * 1024 * 1024))
+)
+FOLD_ANCHOR_BYTES = 64
+FOLD_BASELINE_SCAN_BYTES = 65_536
+FOLD_OWD_BUCKETS_US = (
+    1_000, 2_000, 3_000, 5_000, 7_500, 10_000, 15_000, 20_000, 30_000, 50_000, 100_000, 250_000,
+)
+FOLD_CONDITIONS = ("idle", "low", "high", "idle_bb", "low_bb", "high_bb", "other")
+FOLD_GAP_REASONS = ("rotated_unrecoverable", "truncated", "oversize", "error", "invalid_state")
+FOLD_DIRECTIONS = (("download", "dl_", 7, 9), ("upload", "ul_", 8, 10))
+
+_FOLD: dict | None = None
+
+
+def _new_fold_direction() -> dict:
+    return {
+        "owd_delta_bucket_counts": [0] * (len(FOLD_OWD_BUCKETS_US) + 1),
+        "owd_delta_sum_us": 0.0,
+        "owd_delta_count": 0,
+        "bufferbloat_events": 0,
+        "condition_ticks": {name: 0 for name in FOLD_CONDITIONS},
+        "last_condition": None,
+    }
+
+
+def new_fold() -> dict:
+    return {
+        "schema": FOLD_SCHEMA,
+        "owd_bucket_upper_us": list(FOLD_OWD_BUCKETS_US),
+        "log": None,
+        "rows": 0,
+        "malformed_rows": 0,
+        "gaps": {reason: 0 for reason in FOLD_GAP_REASONS},
+        "last_gap": None,
+        "directions": {name: _new_fold_direction() for name, *_ in FOLD_DIRECTIONS},
+    }
+
+
+def _count(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def valid_fold(fold: object) -> bool:
+    """Accept a persisted fold only if every counter has the exact current shape."""
+    if not isinstance(fold, dict) or fold.get("schema") != FOLD_SCHEMA:
+        return False
+    if fold.get("owd_bucket_upper_us") != list(FOLD_OWD_BUCKETS_US):
+        return False
+    if not (_count(fold.get("rows")) and _count(fold.get("malformed_rows"))):
+        return False
+    gaps = fold.get("gaps")
+    if not isinstance(gaps, dict) or set(gaps) != set(FOLD_GAP_REASONS):
+        return False
+    if not all(_count(value) for value in gaps.values()):
+        return False
+    log = fold.get("log")
+    if log is not None:
+        if not isinstance(log, dict):
+            return False
+        if not all(_count(log.get(key)) for key in ("dev", "ino", "offset")):
+            return False
+        if not isinstance(log.get("anchor"), str):
+            return False
+        try:
+            bytes.fromhex(log["anchor"])
+        except ValueError:
+            return False
+    directions = fold.get("directions")
+    if not isinstance(directions, dict) or set(directions) != {n for n, *_ in FOLD_DIRECTIONS}:
+        return False
+    for direction in directions.values():
+        if not isinstance(direction, dict):
+            return False
+        counts = direction.get("owd_delta_bucket_counts")
+        if not isinstance(counts, list) or len(counts) != len(FOLD_OWD_BUCKETS_US) + 1:
+            return False
+        if not all(_count(value) for value in counts):
+            return False
+        total = direction.get("owd_delta_sum_us")
+        if isinstance(total, bool) or not isinstance(total, (int, float)) or not total >= 0:
+            return False
+        if not _count(direction.get("owd_delta_count")):
+            return False
+        if not _count(direction.get("bufferbloat_events")):
+            return False
+        ticks = direction.get("condition_ticks")
+        if not isinstance(ticks, dict) or set(ticks) != set(FOLD_CONDITIONS):
+            return False
+        if not all(_count(value) for value in ticks.values()):
+            return False
+        if direction.get("last_condition") not in (None, *FOLD_CONDITIONS):
+            return False
+    return True
+
+
+def _record_gap(fold: dict, reason: str) -> None:
+    fold["gaps"][reason] += 1
+    fold["last_gap"] = {"reason": reason, "at": datetime.now().isoformat()}
+
+
+def _condition_label(raw: str, prefix: str) -> str:
+    if raw.startswith(prefix) and raw[len(prefix):] in FOLD_CONDITIONS[:-1]:
+        return raw[len(prefix):]
+    return "other"
+
+
+def fold_summary_line(fold: dict, line: str) -> None:
+    """Fold one log line. Non-SUMMARY lines (LOAD, SHAPER, headers) are ignored."""
+    if not line.startswith("SUMMARY;"):
+        return
+    parts = [part.strip() for part in line.split(";")]
+    if len(parts) < 13:
+        fold["malformed_rows"] += 1
+        return
+    parsed = []
+    for name, prefix, owd_index, condition_index in FOLD_DIRECTIONS:
+        try:
+            owd_us = float(parts[owd_index])
+        except ValueError:
+            fold["malformed_rows"] += 1
+            return
+        if owd_us != owd_us or owd_us in (float("inf"), float("-inf")):
+            fold["malformed_rows"] += 1
+            return
+        parsed.append((name, owd_us, _condition_label(parts[condition_index], prefix)))
+    fold["rows"] += 1
+    for name, owd_us, condition in parsed:
+        direction = fold["directions"][name]
+        bucket = len(FOLD_OWD_BUCKETS_US)
+        for index, upper in enumerate(FOLD_OWD_BUCKETS_US):
+            if owd_us <= upper:
+                bucket = index
+                break
+        direction["owd_delta_bucket_counts"][bucket] += 1
+        # A negative delta counts in the lowest bucket; the sum stays non-negative
+        # so Prometheus can treat it as a counter.
+        direction["owd_delta_sum_us"] += max(0.0, owd_us)
+        direction["owd_delta_count"] += 1
+        direction["condition_ticks"][condition] += 1
+        is_bb = condition.endswith("_bb")
+        previous = direction["last_condition"]
+        if is_bb and (previous is None or not previous.endswith("_bb")):
+            direction["bufferbloat_events"] += 1
+        direction["last_condition"] = condition
+
+
+def _fold_bytes(fold: dict, data: bytes, final: bool) -> int:
+    """Fold complete lines from data; return how many bytes were consumed.
+
+    A trailing partial line is left for the next poll unless final is set (a
+    rotated file that will not grow again)."""
+    if final:
+        consumed = len(data)
+    else:
+        split_at = max(data.rfind(b"\n"), data.rfind(b"\r"))
+        consumed = split_at + 1
+    for line in data[:consumed].decode("utf-8", "replace").splitlines():
+        fold_summary_line(fold, line)
+    return consumed
+
+
+def _anchor_at(handle, offset: int) -> str:
+    start = max(0, offset - FOLD_ANCHOR_BYTES)
+    handle.seek(start)
+    return handle.read(offset - start).hex()
+
+
+def _same_position(handle, stat: os.stat_result, position: dict) -> bool:
+    if (stat.st_dev, stat.st_ino) != (position["dev"], position["ino"]):
+        return False
+    if stat.st_size < position["offset"]:
+        return False
+    return _anchor_at(handle, position["offset"]) == position["anchor"]
+
+
+def _baseline_position(handle, stat: os.stat_result) -> dict:
+    """Start at the end of the last complete line without folding history."""
+    start = max(0, stat.st_size - FOLD_BASELINE_SCAN_BYTES)
+    handle.seek(start)
+    tail = handle.read(stat.st_size - start)
+    split_at = max(tail.rfind(b"\n"), tail.rfind(b"\r"))
+    offset = start + split_at + 1 if split_at >= 0 else stat.st_size
+    return {
+        "dev": stat.st_dev,
+        "ino": stat.st_ino,
+        "offset": offset,
+        "anchor": _anchor_at(handle, offset),
+    }
+
+
+def _drain_rotated(fold: dict, position: dict) -> None:
+    """Fold what the previous log gained after our offset before it was rotated."""
+    rotated = Path(f"{LOG}.old")
+    try:
+        with rotated.open("rb") as handle:
+            stat = os.fstat(handle.fileno())
+            if not _same_position(handle, stat, position):
+                _record_gap(fold, "rotated_unrecoverable")
+                return
+            remaining = stat.st_size - position["offset"]
+            if remaining > FOLD_MAX_READ_BYTES:
+                _record_gap(fold, "oversize")
+                return
+            handle.seek(position["offset"])
+            _fold_bytes(fold, handle.read(remaining), final=True)
+    except FileNotFoundError:
+        _record_gap(fold, "rotated_unrecoverable")
+
+
+def _advance_fold(fold: dict) -> None:
+    try:
+        handle = LOG.open("rb")
+    except FileNotFoundError:
+        return
+    with handle:
+        stat = os.fstat(handle.fileno())
+        position = fold["log"]
+        if position is None:
+            fold["log"] = _baseline_position(handle, stat)
+            return
+        if _same_position(handle, stat, position):
+            start = position["offset"]
+        else:
+            if (stat.st_dev, stat.st_ino) != (position["dev"], position["ino"]):
+                _drain_rotated(fold, position)
+            else:
+                _record_gap(fold, "truncated")
+            start = 0
+        remaining = stat.st_size - start
+        if remaining > FOLD_MAX_READ_BYTES:
+            _record_gap(fold, "oversize")
+            fold["log"] = _baseline_position(handle, stat)
+            return
+        handle.seek(start)
+        consumed = _fold_bytes(fold, handle.read(remaining), final=False)
+        offset = start + consumed
+        fold["log"] = {
+            "dev": stat.st_dev,
+            "ino": stat.st_ino,
+            "offset": offset,
+            "anchor": _anchor_at(handle, offset),
+        }
+
+
+def update_summary_fold() -> dict | None:
+    """Advance the fold to the end of the log and return a snapshot for the state.
+
+    Never raises: a fold failure must not stop the state bridge. It is counted
+    as an "error" gap and the fold re-baselines on the next poll."""
+    global _FOLD
+    if not FOLD_ENABLED:
+        return None
+    if _FOLD is None:
+        previous = previous_state_snapshot()
+        persisted = previous.get(FOLD_KEY) if isinstance(previous, dict) else None
+        if persisted is not None and valid_fold(persisted):
+            _FOLD = json.loads(json.dumps(persisted))
+        else:
+            _FOLD = new_fold()
+            if persisted is not None:
+                _record_gap(_FOLD, "invalid_state")
+    try:
+        _advance_fold(_FOLD)
+    except Exception:  # noqa: BLE001 - isolate the fold from the bridge loop
+        _record_gap(_FOLD, "error")
+        _FOLD["log"] = None
+    return json.loads(json.dumps(_FOLD))
+
+
 def old_rtt(previous_state: object = _READ_PREVIOUS_STATE) -> tuple[float, float]:
     if previous_state is _READ_PREVIOUS_STATE:
         previous_state = previous_state_snapshot()
@@ -905,8 +1202,11 @@ def main() -> int:
     cleanup_interval = 900  # 15 minutes (matches wanctl maintenance_interval_seconds)
     while True:
         parsed = latest_parsed_row()
+        fold = update_summary_fold()
         if parsed:
             state, green_streak = build_state(parsed, green_streak)
+            if fold is not None:
+                state[FOLD_KEY] = fold
             write_state(state)
             write_metrics(state)
         if ONESHOT:

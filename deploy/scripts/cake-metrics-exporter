@@ -42,17 +42,159 @@ def _age_seconds(timestamp: str):
         return None
 
 
+FOLD_SCHEMA = 1
+FOLD_CONDITIONS = ("idle", "low", "high", "idle_bb", "low_bb", "high_bb", "other")
+FOLD_GAP_REASONS = ("rotated_unrecoverable", "truncated", "oversize", "error", "invalid_state")
+
+
+def _count(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _le(upper_us) -> str:
+    return f"{upper_us / 1_000_000:g}"
+
+
+def _valid_fold(fold) -> bool:
+    """The per-tick SUMMARY fold written by the state bridge, in its exact shape."""
+    if not isinstance(fold, dict) or fold.get("schema") != FOLD_SCHEMA:
+        return False
+    bounds = fold.get("owd_bucket_upper_us")
+    if not isinstance(bounds, list) or not bounds:
+        return False
+    if any(_number(b) is None or b <= 0 for b in bounds) or sorted(set(bounds)) != bounds:
+        return False
+    if not (_count(fold.get("rows")) and _count(fold.get("malformed_rows"))):
+        return False
+    gaps = fold.get("gaps")
+    if not isinstance(gaps, dict) or set(gaps) != set(FOLD_GAP_REASONS):
+        return False
+    if not all(_count(v) for v in gaps.values()):
+        return False
+    directions = fold.get("directions")
+    if not isinstance(directions, dict) or set(directions) != {"download", "upload"}:
+        return False
+    for d in directions.values():
+        if not isinstance(d, dict):
+            return False
+        counts = d.get("owd_delta_bucket_counts")
+        if not isinstance(counts, list) or len(counts) != len(bounds) + 1:
+            return False
+        if not all(_count(c) for c in counts) or d.get("owd_delta_count") != sum(counts):
+            return False
+        if _number(d.get("owd_delta_sum_us")) is None or not _count(d.get("bufferbloat_events")):
+            return False
+        ticks = d.get("condition_ticks")
+        if not isinstance(ticks, dict) or set(ticks) != set(FOLD_CONDITIONS):
+            return False
+        if not all(_count(v) for v in ticks.values()):
+            return False
+    return True
+
+
 def render() -> str:  # noqa: C901 - direct translation of the stable exporter contract
     out: list[str] = []
     seen: set[str] = set()
 
-    def emit(name: str, value, labels: dict[str, str], mtype: str, help_: str):
-        if name not in seen:
-            out.append(f"# HELP {name} {help_}")
-            out.append(f"# TYPE {name} {mtype}")
-            seen.add(name)
+    def emit(name: str, value, labels: dict[str, str], mtype: str, help_: str, family=None):
+        family = family or name
+        if family not in seen:
+            out.append(f"# HELP {family} {help_}")
+            out.append(f"# TYPE {family} {mtype}")
+            seen.add(family)
         lbl = ",".join(f'{k}="{_esc(v)}"' for k, v in labels.items())
         out.append(f"{name}{{{lbl}}} {value}")
+
+    def emit_fold(wan: str, fold) -> None:
+        ok = _valid_fold(fold)
+        emit(
+            "cake_summary_fold_up",
+            int(ok),
+            {"wan": wan},
+            "gauge",
+            "1 if the state carries a valid per-tick SUMMARY fold from the bridge",
+        )
+        if not ok:
+            return
+        emit(
+            "cake_summary_rows_total",
+            fold["rows"],
+            {"wan": wan},
+            "counter",
+            "cake-autorate SUMMARY rows folded (one per controller tick)",
+        )
+        emit(
+            "cake_summary_malformed_rows_total",
+            fold["malformed_rows"],
+            {"wan": wan},
+            "counter",
+            "SUMMARY rows the bridge could not parse",
+        )
+        for reason in FOLD_GAP_REASONS:
+            emit(
+                "cake_summary_fold_gaps_total",
+                fold["gaps"][reason],
+                {"wan": wan, "reason": reason},
+                "counter",
+                "Times the fold restarted without reading every row (window incomplete)",
+            )
+        bounds = fold["owd_bucket_upper_us"]
+        for direction in ("download", "upload"):
+            d = fold["directions"][direction]
+            labels = {"wan": wan, "direction": direction}
+            cumulative = 0
+            # The last count is the overflow (+Inf) bucket, rendered from the total below.
+            finite_counts = d["owd_delta_bucket_counts"][: len(bounds)]
+            for upper, count in zip(bounds, finite_counts, strict=True):
+                cumulative += count
+                emit(
+                    "cake_owd_delta_seconds_bucket",
+                    cumulative,
+                    {**labels, "le": _le(upper)},
+                    "histogram",
+                    "Per-tick cake-autorate delay delta over baseline. With the RTT pinger "
+                    "both directions carry the same round-trip value: not a one-way delay",
+                    family="cake_owd_delta_seconds",
+                )
+            emit(
+                "cake_owd_delta_seconds_bucket",
+                d["owd_delta_count"],
+                {**labels, "le": "+Inf"},
+                "histogram",
+                "",
+                family="cake_owd_delta_seconds",
+            )
+            emit(
+                "cake_owd_delta_seconds_sum",
+                round(d["owd_delta_sum_us"] / 1_000_000, 6),
+                labels,
+                "histogram",
+                "",
+                family="cake_owd_delta_seconds",
+            )
+            emit(
+                "cake_owd_delta_seconds_count",
+                d["owd_delta_count"],
+                labels,
+                "histogram",
+                "",
+                family="cake_owd_delta_seconds",
+            )
+            emit(
+                "cake_bufferbloat_events_total",
+                d["bufferbloat_events"],
+                labels,
+                "counter",
+                "Transitions into a *_bb (bufferbloat) load condition, per direction",
+            )
+            for condition in FOLD_CONDITIONS:
+                emit(
+                    "cake_load_ticks_total",
+                    d["condition_ticks"][condition],
+                    {**labels, "condition": condition},
+                    "counter",
+                    "SUMMARY ticks per cake-autorate load condition (other = unrecognised)",
+                )
 
     for wan in WANS:
         wan = wan.strip()
@@ -149,6 +291,8 @@ def render() -> str:  # noqa: C901 - direct translation of the stable exporter c
                 "gauge",
                 "Seconds since the state snapshot was written (freshness)",
             )
+
+        emit_fold(wan, data.get("summary_fold"))
 
         cake_stats = data.get("cake_stats")
         stats_ok = isinstance(cake_stats, dict) and cake_stats.get("collection_ok") is True

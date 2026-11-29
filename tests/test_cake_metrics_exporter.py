@@ -143,8 +143,10 @@ def test_rich_exposition_has_fixed_labels_types_units_and_cardinality(
     samples = [line for line in exposition.splitlines() if line and not line.startswith("#")]
     names = _metric_names(exposition)
 
-    assert len(samples) == 182
-    assert len(names) == 23
+    # 182 legacy samples + cake_summary_fold_up 0 per WAN (no fold in this state).
+    assert len(samples) == 184
+    assert len(names) == 24
+    assert 'cake_summary_fold_up{wan="spectrum"} 0' in exposition
     assert names >= LEGACY_METRICS
     assert "# TYPE cake_tin_sent_packets_total counter" in exposition
     assert "# TYPE cake_tin_resets_total counter" in exposition

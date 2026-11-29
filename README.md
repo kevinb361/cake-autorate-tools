@@ -13,8 +13,9 @@ install separately (see [Requirements](#requirements)).
 | Tool | What it does | Runs on |
 |---|---|---|
 | [State bridge](#quick-start-exporter-and-dashboard) (`deploy/scripts/cake-autorate-state-bridge`) | Follows cake-autorate's log and writes per-WAN state JSON, a SQLite metrics database and a `/health` endpoint | shaper, as root |
-| [Metrics exporter](#quick-start-exporter-and-dashboard) (`deploy/scripts/cake-metrics-exporter`) | Read-only Prometheus exporter over the bridge's state: shaped rate, RTT rise over baseline, per-tin delay, backlog, drops and ECN marks | shaper, unprivileged |
+| [Metrics exporter](#quick-start-exporter-and-dashboard) (`deploy/scripts/cake-metrics-exporter`) | Read-only Prometheus exporter over the bridge's state: shaped rate, RTT rise over baseline, per-tin delay, backlog, drops and ECN marks, plus [per-tick delay histograms and bufferbloat event counters](docs/SUMMARY_FOLD.md) | shaper, unprivileged |
 | Grafana dashboard (`deploy/monitoring/grafana/network-cake.json`) | Eight panels over the exporter's metrics | Grafana |
+| [Bufferbloat parity counter](docs/SUMMARY_FOLD.md#parity-check) (`scripts/cake-autorate-bb-count.py`) | Counts SUMMARY ticks and bufferbloat events in captured cake-autorate logs for a time window, to check the exporter's counters. Read-only | anywhere with the logs |
 | [rrul-slot](docs/RRUL_SLOT.md) (`scripts/rrul-slot.sh`) | One [flent](https://flent.org/) RRUL bufferbloat test per scheduled slot, or an evening sweep over download caps | a LAN measurement host, as a user |
 | rrul-slot analyzer (`scripts/rrul_shadow_analyzer.py`) | Reads rrul-slot's sweep results and suggests a download cap per hour of day. It only reports; it applies nothing | measurement host |
 | [Capacity sweep](docs/CAPACITY_SWEEP.md) (`scripts/capacity-sweep.sh`) | Paced iperf3 download steps with fping latency checks, stopping at the knee | measurement host |
@@ -121,6 +122,8 @@ Symlinking them into `/run/wanctl` is unsupported.
 **Metrics exporter:** Python 3.11+ (standard library only) and read access to the bridge's state files.
 
 **Grafana dashboard:** a Prometheus data source that scrapes the exporter.
+
+**Bufferbloat parity counter:** Python 3.11+ (standard library only) and read access to the cake-autorate logs.
 
 **rrul-slot and its analyzer:** bash, GNU awk, `jq`, `flock` and `setsid` (util-linux), procps `pgrep`, coreutils
 `timeout`, `flent` with `netperf`, `fping`, `irtt`, a netperf endpoint you control, and a Prometheus query command
