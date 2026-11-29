@@ -682,6 +682,73 @@ def test_exact_width_line_before_started_does_not_keep_old_settings(run, tmp_pat
     assert classes(rs, "2")["observed"] == 5
 
 
+def padded(line: str, n: int) -> str:
+    # the record followed by filler, n bytes in all (ASCII, so bytes == characters)
+    out = line + "; " + "z" * (n - len(line) - 2)
+    assert len(out.encode()) == n
+    return out
+
+
+@pytest.mark.parametrize("size", [4097, 6000, 8191])
+def test_oversized_line_before_a_state_change_ends_the_period(run, tmp_path, size):
+    # Codex pre-publish finding: a line over 4096 but under 8192 bytes arrives whole from fold and
+    # used to be skipped without ending the period. Here it hides a real IDLE -> RUNNING change; the
+    # seconds after it must not count as asleep. Unlike an 8192-byte piece, the line right after it
+    # is read normally.
+    log = tracked_start()
+    for s in range(1, 6):
+        log.observed(T0 + s)
+    log.state(T0 + 6.2, "RUNNING", "IDLE")
+    for s in range(6, 11):
+        log.loadonly(T0 + s)
+    log.state(T0 + 11.01, "IDLE", "RUNNING")
+    log.lines[-1] = padded(log.lines[-1], size)
+    for s in range(11, 21):
+        log.loadonly(T0 + s)
+    rs = rows(run("report", "--emit-rows", write(tmp_path, "state.log", log)).stdout)
+    assert classes(rs, "1") == {"observed": 5, "asleep": 4, "stalled": 0, "loadonly": 1, "unknown": 0, "lost": 0}
+    assert classes(rs, "2") == {"observed": 0, "asleep": 0, "stalled": 0, "loadonly": 10, "unknown": 0, "lost": 0}
+    assert prow(rs, "2")[2:6] == ["?", "break", "0", "0"]
+    assert [r[3] for r in rs if r[0] == "G"] == ["overlong"]
+
+
+@pytest.mark.parametrize("size", [4097, 8191])
+def test_oversized_line_before_started_does_not_keep_old_settings(run, tmp_path, size):
+    # Codex pre-publish finding, restart variant: the oversized line hides a real Started line; the
+    # data after it must not inherit period 1's settings or tracked state.
+    log = tracked_start()
+    for s in range(1, 6):
+        log.observed(T0 + s)
+    log.started(T0 + 6.5)
+    log.lines[-1] = padded(log.lines[-1], size)
+    for s in range(7, 12):
+        log.observed(T0 + s)
+    rs = rows(run("report", "--emit-rows", write(tmp_path, "start.log", log)).stdout)
+    assert prow(rs, "1")[5] == "1"
+    p2 = prow(rs, "2")
+    assert p2[2:6] == ["?", "break", "0", "0"]
+    assert p2[6:15] == ["-"] * 6 + ["?", "?", "?"]
+    assert classes(rs, "2")["observed"] == 5
+    out = run("report", write(tmp_path, "start2.log", log)).stdout
+    assert "note: 1 malformed line(s) were skipped." in out
+    assert "data breaks (overlong): 1" in out
+
+
+def test_line_of_exactly_the_read_cap_does_not_end_the_period(run, tmp_path):
+    # the boundary: a 4096-byte line is within the cap. It is malformed here and skipped, but it
+    # is read whole, so it does not end the period.
+    log = tracked_start()
+    for s in range(1, 6):
+        log.observed(T0 + s)
+    log.lines.append(padded("DEBUG; filler", 4096))
+    for s in range(6, 11):
+        log.observed(T0 + s)
+    rs = rows(run("report", "--emit-rows", write(tmp_path, "cap.log", log)).stdout)
+    assert not [r for r in rs if r[0] == "G"]
+    assert prow(rs, "1")[5] == "1"
+    assert classes(rs, "1")["observed"] == 10
+
+
 def test_long_gap_is_counted_without_hour_by_hour_work(run, tmp_path):
     # build review r1 B2: two lines decades apart (inside 2000..2100) finish promptly
     log = Log().headers()

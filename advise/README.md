@@ -67,9 +67,10 @@ autorate-advise report /var/log/cake-autorate.primary.log.old /var/log/cake-auto
 Files can be plain or `.gz`, for example an export from cake-autorate's `log_file_export`. Each file is read once, as
 a stream. `--max-bytes N` (default 1 GiB) caps the total bytes read across all files, counted after decompression.
 At the cap, reading stops, including decompression, and the cut-off last line is dropped. A gzip file is not checked
-for damage past that point. Timestamps must fall between the years 2000 and 2100. Lines longer than 4096 bytes are
-skipped. A line of 8192 bytes or more also ends the current period, and the line right after it is skipped too: the
-tool cannot reliably tell where that line ended.
+for damage past that point. Timestamps must fall between the years 2000 and 2100. A line longer than 4096 bytes is
+skipped and ends the current period: the skipped line could have been a restart or a state change, so settings and
+state after it are unknown. When a line is exactly 8192 bytes long, or an exact multiple of that, the line right
+after it is skipped too: the tool cannot tell where such a line ended.
 
 The report treats **each file as a separate period**, because it cannot prove that nothing happened between files.
 cake-autorate may have restarted with other settings. A header block in the middle of a file (as in an export) is

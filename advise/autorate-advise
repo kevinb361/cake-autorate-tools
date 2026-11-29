@@ -368,12 +368,15 @@ function handle(line,   n, f, ty, ts, sec, msg, i) {
 	# bytes followed directly by a real line also discards that real line. Because the discarded
 	# line could have been a state change, a header or a Started line, the piece also ends the
 	# period (break "overlong"): what follows has unknown settings and untracked state.
+	# A shorter line over MAXLEN bytes arrives whole; it is rejected and ends the period for the
+	# same reason, so every line over MAXLEN bytes ends the period, whatever its length.
 	if (line == "") { cont = 0; return }
 	if (substr(line, 1, 1) == MK) { cont = 0; marker(substr(line, 2)); return }
 	if (cont) { cont = (length(line) == FW); return }
 	if (length(line) == FW) { cont = 1; rej++; brk("overlong", last_ts); return }
 	if (skip_file) return
-	if (length(line) > MAXLEN || index(line, "\001") > 0) { rej++; return }
+	if (length(line) > MAXLEN) { rej++; brk("overlong", last_ts); return }
+	if (index(line, "\001") > 0) { rej++; return }
 	n = split(line, f, "; ")
 	ty = f[1]
 	if (ty ~ /_HEADER$/) { header(line, ty); return }
