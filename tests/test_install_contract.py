@@ -70,7 +70,7 @@ def test_state_file_is_private_and_chowned_to_configured_ids_before_replace(
 
 def test_readme_prepares_exporter_account_before_any_unit_starts() -> None:
     readme = README.read_text(encoding="utf-8")
-    account_step = readme.index("### Account and directories (before starting any unit)")
+    account_step = readme.index("sudo useradd --system --no-create-home --shell /usr/sbin/nologin wanctl")
     first_start = readme.index("systemctl enable --now cake-autorate-state-bridge@")
     assert account_step < first_start
     assert "WANCTL_STATE_UID" in readme[account_step:first_start]
