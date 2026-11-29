@@ -476,7 +476,7 @@ run_step() { # rate
   pd=$(prom_range_minmax 'max(cake_tin_peak_delay_seconds{wan="spectrum",direction="download"})*1000' $((tl + OMIT)) "$t1" 5) \
     || finish invalid 1 "telemetry-missing:peak-delay-$rate"
 
-  # Path check (plan r2 section 4): the Spectrum CAKE byte delta must carry the goodput; ATT must not.
+  # Path check: the tested WAN's CAKE download bytes must carry the goodput, and the other WAN's must not rise with it.
   win=$((t1 - tl + 15))
   spec=$(prom_scalar "sum(increase(cake_tin_sent_bytes_total{wan=\"spectrum\",direction=\"download\"}[${win}s]))" "$((t1 + 5))") \
     || finish invalid 1 "telemetry-missing:spectrum-bytes-$rate"

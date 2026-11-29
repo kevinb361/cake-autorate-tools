@@ -212,6 +212,39 @@ def test_first_poll_baselines_without_folding_history_then_counts_each_row_once(
 
 
 @pytest.mark.parametrize("wan", WANS)
+def test_first_row_still_being_written_at_baseline_is_counted_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, wan: str
+) -> None:
+    """No line end anywhere yet: the baseline starts at that row, so it is folded when it completes."""
+    ns = load_bridge(monkeypatch, tmp_path, wan)
+    log = ns["LOG"]
+    row = summary(1, 2000, 2000, "dl_idle_bb", "ul_idle")
+    log.write_text(row[:20], "utf-8")
+
+    first = ns["update_summary_fold"]()
+    assert first["rows"] == 0 and first["log"]["offset"] == 0
+
+    append(log, row[20:])
+    second = ns["update_summary_fold"]()
+    assert second["rows"] == 1 and second["malformed_rows"] == 0
+    assert second["directions"]["download"]["bufferbloat_events"] == 1
+    assert sum(second["gaps"].values()) == 0
+
+
+@pytest.mark.parametrize("wan", WANS)
+def test_overlong_tail_without_line_end_baselines_at_end(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, wan: str
+) -> None:
+    """More than the baseline scan with no line end cannot be a log row: start at the end of the file."""
+    ns = load_bridge(monkeypatch, tmp_path, wan)
+    log = ns["LOG"]
+    log.write_text("x" * (ns["FOLD_BASELINE_SCAN_BYTES"] + 10), "utf-8")
+
+    first = ns["update_summary_fold"]()
+    assert first["rows"] == 0 and first["log"]["offset"] == log.stat().st_size
+
+
+@pytest.mark.parametrize("wan", WANS)
 def test_rotation_drains_the_old_file_before_the_new_one(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, wan: str
 ) -> None:

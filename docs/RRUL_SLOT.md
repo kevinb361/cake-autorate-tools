@@ -12,9 +12,9 @@ It has two modes:
 (Central time, default `19:35 21:05 22:35`) and single otherwise.
 
 `scripts/rrul_shadow_analyzer.py` turns the rows into a daily **shadow** recommendation, a per-hour table with reasons
-(see [Shadow analyzer](#shadow-analyzer-phase-2)). Neither script applies anything to the live ceiling. A sweep holds a
+(see [Shadow analyzer](#shadow-analyzer)). Neither script applies anything to the live ceiling. A sweep holds a
 cap only for its own runs and restores the controller afterwards. Applying a table to the ceiling would be a separate,
-reviewed change (phase 3).
+deliberate change outside these scripts.
 
 ## Why RRUL, and what one row means
 
@@ -40,7 +40,7 @@ queue in CAKE instead of upstream. A sweep tests it directly: the same slot, min
 the control and at lower caps.
 
 **Shaper helper.** `wanctl-sweep-cap` runs on the shaper (installed separately as root at
-`/usr/local/sbin/wanctl-sweep-cap`; it is not part of this change). The protocol used here is that of its reviewed r2:
+`/usr/local/sbin/wanctl-sweep-cap`; it is not part of this repository). rrul-slot expects this protocol:
 
 | Call | What it does | Exit |
 |---|---|---|
@@ -344,7 +344,7 @@ stays a proposal until that comparison is made.
 Raw data per run is about 0.3 MB (flent data file plus fping log), under 0.5 GB/year at 4 runs/day. Keep `rrul.csv`
 indefinitely; prune raw `runs/` by hand after any analysis that needs them. The script never deletes data.
 
-## Shadow analyzer (phase 2)
+## Shadow analyzer
 
 `scripts/rrul_shadow_analyzer.py` reads `rrul.csv` (v1) and `rrul-v2.csv` and writes
 `<data dir>/shadow/shadow-YYYY-MM-DD.{json,md}`: one line per hour of day (Central) with the recommended cap, its basis

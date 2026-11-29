@@ -3,6 +3,6 @@
 
 PAIRS="att-modem spec-modem"
 
-# Reserved for Phase 236 watchdog reconciliation.
+# Watchdog timeout in ms, read by scripts/silicom-bypass. HEARTBEAT_MS is not read by any tool in this repository.
 WD_TIMEOUT_MS=10000
 HEARTBEAT_MS=3000

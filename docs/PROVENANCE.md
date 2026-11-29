@@ -21,7 +21,7 @@ the SHA-256 of the source file at the named wanctl commit:
 |---|---|---|---|---|
 | `LICENSE` | `LICENSE` | 7677720f | c23aa671e740 | verbatim |
 | `deploy/scripts/cake-metrics-exporter` | same | **40c12f4c** | 066d3a60bc47 | edited (I) |
-| `deploy/scripts/cake-autorate-state-bridge` | `deploy/scripts/cake-autorate-spectrum-state-bridge` | **70b48eed** | c3fe6a32a3e0 | edited (A, I, J) |
+| `deploy/scripts/cake-autorate-state-bridge` | `deploy/scripts/cake-autorate-spectrum-state-bridge` | **70b48eed** | c3fe6a32a3e0 | edited (A, I, J, L) |
 | `tests/test_cake_autorate_bridge_condition.py` | same | **70b48eed** | a43ea57b30fa | edited (G, J) |
 | `docs/STATE_BRIDGE.md` | condition and freshness paragraphs of `docs/DEPLOYMENT.md` | **70b48eed** | — | new (J) |
 | `scripts/cake-autorate-bb-count.py` | same | **40c12f4c** | acb80b6c2573 | verbatim (I) |
@@ -30,7 +30,7 @@ the SHA-256 of the source file at the named wanctl commit:
 | `scripts/wanctl-bpctl-watchdog-bypass` | same | 7677720f | cd9001ce2c6c | verbatim |
 | `deploy/systemd/wanctl-bpctl-init` | same (not `scripts/wanctl-bpctl-init`) | 7677720f | c832651bd471 | verbatim |
 | `scripts/silicom-bypass` | same | 7677720f | c44668aec688 | verbatim |
-| `deploy/scripts/silicom-bypass.conf.example` | same | 7677720f | 7975b3cbb6ac | verbatim |
+| `deploy/scripts/silicom-bypass.conf.example` | same | 7677720f | 7975b3cbb6ac | edited (K) |
 | `deploy/scripts/bpctl-watchdog-spectrum.env.example` | same | 7677720f | 59a9f18b57e8 | verbatim |
 | `deploy/scripts/bpctl-watchdog-att.env.example` | same | 7677720f | e5a27d06cdee | verbatim |
 | `deploy/systemd/cake-metrics-exporter.service` | same | 7677720f | e64368e0ab0e | edited (B) |
@@ -53,7 +53,7 @@ the SHA-256 of the source file at the named wanctl commit:
 | `deploy/capacity-sweep/wanctl-capacity-sweep.service` | same | 7677720f | 2e4b7b167d54 | verbatim |
 | `deploy/capacity-sweep/wanctl-capacity-sweep.timer` | same | 7677720f | 9a36b85137b1 | verbatim |
 | `deploy/monitoring/grafana/network-cake.json` | same | 7677720f | 271ae93cad0b | verbatim |
-| `docs/RRUL_SLOT.md` | same | **13b1cf44** | 4b3ec9fa8a44 | verbatim (D) |
+| `docs/RRUL_SLOT.md` | same | **13b1cf44** | 4b3ec9fa8a44 | edited (D, K) |
 | `docs/CAPACITY_SWEEP.md` | same | 7677720f | 1bb690f27998 | verbatim |
 | `docs/SILICOM-BYPASS.md` | same | 7677720f | 6a2b68268213 | rewritten (F) |
 | `docs/cake-on-mikrotik.md` | wanctl docs (cited inside) | 7677720f | — | new |
@@ -80,7 +80,7 @@ the SHA-256 of the source file at the named wanctl commit:
   bridge units. A commented `CAKE_EXPORTER_WANS` hint was added.
 - **C.** The two per-WAN bridge units, which differed only in `Environment=` values, became the template
   `cake-autorate-state-bridge@.service` plus an `EnvironmentFile` example with placeholders.
-- **D.** The installed shadow analyzer was the 13b1cf44 version. wanctl main later added a phase-3 status record
+- **D.** The installed shadow analyzer was the 13b1cf44 version. wanctl main later added a status record
   (`21c84d58`) used by a ceiling applier that is not part of this repository. The analyzer's doc and tests come from
   the same commit as the analyzer.
 - **E.** The installed timer was the e4a6115d version, which has day slots only. The installed host also had a local
@@ -114,8 +114,15 @@ the SHA-256 of the source file at the named wanctl commit:
   cannot decide the result; the expected CSV header constant is named `CSV_HEADER`. `tests/test_rrul_slot.py`: the
   same competing-load isolation note, and every launch pins `--mode single` so results do not depend on the time of
   day. `tests/test_rrul_slot_sweep.py`, `scripts/rrul-slot.sh`, `scripts/capacity-sweep.sh` and
-  `scripts/rrul_shadow_analyzer.py`: comments that pointed at private scripts now state the rule itself. No script
-  behavior changed.
+  `scripts/rrul_shadow_analyzer.py`: comments that pointed at private scripts or internal planning steps now state the
+  rule itself. `docs/RRUL_SLOT.md` and `deploy/scripts/silicom-bypass.conf.example`: the same for their text (the
+  "Shadow analyzer" heading lost its planning suffix; the example's timing comment now says which key is read). No
+  script behavior changed.
+- **L.** A fix made here, not in wanctl: when the bridge's summary fold first starts on a log that has no line end at
+  all (cake-autorate still writing its first row), it now starts at that row instead of at the end of the file, so
+  the row is folded once complete. A tail longer than the baseline scan with no line end still starts at the end.
+  Regression tests: `test_first_row_still_being_written_at_baseline_is_counted_once` and
+  `test_overlong_tail_without_line_end_baselines_at_end` in `tests/test_cake_autorate_summary_fold.py`.
 
 ## Limitations of the extraction
 

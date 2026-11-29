@@ -3,8 +3,8 @@
 recommended, and why.
 
 SHADOW ONLY. The output is a dated recommendation file (JSON + Markdown). Nothing reads it automatically, and this
-script changes no controller, shaper or ceiling setting. Applying a table to the live ceiling is a separate, reviewed
-step (phase 3) with its own approval.
+script changes no controller, shaper or ceiling setting. Applying a table to the live ceiling would be a separate
+change, made deliberately and outside this script.
 
 Inputs (read-only):
 - rrul.csv (schema rrul-v1, single runs at the configured ceiling) and rrul-v2.csv (rrul-v2: single runs and sweeps)

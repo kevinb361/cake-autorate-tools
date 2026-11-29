@@ -576,12 +576,21 @@ def _same_position(handle, stat: os.stat_result, position: dict) -> bool:
 
 
 def _baseline_position(handle, stat: os.stat_result) -> dict:
-    """Start at the end of the last complete line without folding history."""
+    """Start at the end of the last complete line without folding history.
+
+    A file with no line end at all is a first line still being written: start at
+    its beginning so that row is folded once it is complete. A tail longer than the
+    scan with no line end cannot be a log row, so that case starts at the end."""
     start = max(0, stat.st_size - FOLD_BASELINE_SCAN_BYTES)
     handle.seek(start)
     tail = handle.read(stat.st_size - start)
     split_at = max(tail.rfind(b"\n"), tail.rfind(b"\r"))
-    offset = start + split_at + 1 if split_at >= 0 else stat.st_size
+    if split_at >= 0:
+        offset = start + split_at + 1
+    elif start == 0:
+        offset = 0
+    else:
+        offset = stat.st_size
     return {
         "dev": stat.st_dev,
         "ino": stat.st_ino,
