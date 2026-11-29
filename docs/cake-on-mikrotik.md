@@ -6,10 +6,12 @@ queues on a MikroTik router driven over the REST API, and ended with CAKE on a L
 [cake-autorate](https://github.com/lynxthecat/cake-autorate). The plan speeds above are approximate; the sources quote
 several slightly different figures.
 
-The wanctl code is archived for reference at `<wanctl-archive-url>`, commit `7677720f1b123512b6a59ec6f271338c851064cf`.
-Its docs that this guide draws on are `docs/CABLE_TUNING.md`, `docs/CALIBRATION.md`, `docs/CONFIGURATION.md`,
-`docs/GETTING-STARTED.md`, `docs/QOS_CLASSIFICATION_CONTRACT.md`, `docs/ARCHITECTURE.md` and
-`docs/archive/TRANSPORT_COMPARISON.md`. Paths below refer to that commit.
+The wanctl code is archived for reference at [kevinb361/wanctl](https://github.com/kevinb361/wanctl). Its final source
+tree is published there without history, as commit `e1afd26db0789646c235d9206bfa9a4e5661b843`, with site-specific
+addresses and names replaced by documentation placeholders. Its docs that this guide draws on are
+`docs/CABLE_TUNING.md`, `docs/CALIBRATION.md`, `docs/CONFIGURATION.md`, `docs/GETTING-STARTED.md`,
+`docs/QOS_CLASSIFICATION_CONTRACT.md`, `docs/ARCHITECTURE.md` and `docs/archive/TRANSPORT_COMPARISON.md`. Paths below
+refer to that commit.
 
 **Read the limits first.**
 
