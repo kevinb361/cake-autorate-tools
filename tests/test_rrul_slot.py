@@ -313,8 +313,10 @@ def _set_flent_data(fake_dir: Path, data: dict) -> None:
 def _run(
     tmp_path: Path, env: dict[str, str], *extra: str, timeout: int = 25
 ) -> subprocess.CompletedProcess:
+    # Pin single mode: the default "auto" picks sweep mode for 10 minutes after each built-in evening slot (US
+    # Central), which made these tests depend on the wall clock. Sweep mode is tested in test_rrul_slot_sweep.py.
     return subprocess.run(
-        ["bash", str(SCRIPT), "--data-dir", str(tmp_path / "data"), *extra, "slot"],
+        ["bash", str(SCRIPT), "--data-dir", str(tmp_path / "data"), "--mode", "single", *extra, "slot"],
         env=env,
         capture_output=True,
         text=True,
@@ -674,7 +676,7 @@ def test_deadline_during_run_tears_down_owned_children(tmp_path: Path, env: dict
 
 def test_sigterm_tears_down_owned_processes(tmp_path: Path, env: dict[str, str]) -> None:
     run = subprocess.Popen(
-        ["bash", str(SCRIPT), "--data-dir", str(tmp_path / "data"), "slot"],
+        ["bash", str(SCRIPT), "--data-dir", str(tmp_path / "data"), "--mode", "single", "slot"],
         env={**env, "FAKE_FLENT_MODE": "hang"},
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
