@@ -127,6 +127,9 @@ series() { # low high: grid points from $3 to $4 every $5 s, first point low, th
 }
 scalar() { echo "[{\"metric\": {}, \"value\": [$now, \"$1\"]}]"; }
 case $1:$2 in
+  range:*cake_tin_sent_packets_total*tin=\"voice\"*)
+    [ "${FAKE_VOICE_MODE:-ok}" = missing ] && { echo '[]'; exit 0; }
+    series 1.0 "${FAKE_VOICE_PPS:-2.0}" "$3" "$4" "$5" ;;
   range:*cake_tin_sent_bytes_total*)
     [ "$mode" = busy ] && { series 0.4 55.0 "$3" "$4" "$5"; exit 0; }
     series 0.2 0.9 "$3" "$4" "$5" ;;
@@ -161,11 +164,19 @@ esac
 echo 780000
 """
 
-# Stands in for pgrep: FAKE_PGREP_MODE none (exit 1), match (exit 0 with one line) or error (exit 2).
+# Stands in for pgrep: FAKE_PGREP_MODE none (exit 1), match (exit 0 with one line), irtt (two always-on irtt clients,
+# PIDs 4243 and 4244), irtt-netperf (those two plus the netperf line), line (the one line in FAKE_PGREP_LINE) or error (exit 2).
 FAKE_PGREP = r"""#!/usr/bin/env bash
 echo "$*" >> "$FAKE_DIR/pgrep.calls"
+irtt() {
+  echo "4243 /usr/bin/irtt client -o - -Q -d 60s -i 20ms -l 64 --local=192.0.2.20 198.51.100.7:2112"
+  echo "4244 /usr/bin/irtt client -o - -Q -d 60s -i 20ms -l 64 --local=192.0.2.21 198.51.100.8:2112"
+}
 case ${FAKE_PGREP_MODE:-none} in
   match) echo "4242 netperf -H 198.51.100.1 -t TCP_MAERTS"; exit 0 ;;
+  irtt) irtt; exit 0 ;;
+  line) echo "$FAKE_PGREP_LINE"; exit 0 ;;
+  irtt-netperf) irtt; echo "4242 netperf -H 198.51.100.1 -t TCP_MAERTS"; exit 0 ;;
   error) echo "pgrep: cannot read /proc" >&2; exit 2 ;;
 esac
 exit 1
@@ -900,3 +911,144 @@ def test_unrecorded_or_bad_wan_record_with_history_is_refused(
     assert (data / name).read_text() == "old,history\n"
     if record is None:
         assert "no recorded WAN" in proc.stderr and not (data / "wan").exists()
+
+
+# --- RRUL_SLOT_IGNORE_UNITS: an always-on irtt exporter is not competing load ----------------------------------------
+
+EXPORTER_CGROUP = "0::/system.slice/irtt-exporter.service\n"
+SESSION_CGROUP = "0::/user.slice/user-1000.slice/session-3.scope\n"
+
+
+def _proc_tree(tmp_path: Path, cgroups: dict[int, str | None]) -> Path:
+    """A fake /proc: PID -> cgroup file text; None makes the PID directory with no readable cgroup file."""
+    root = tmp_path / "proc"
+    root.mkdir()
+    for pid, text in cgroups.items():
+        (root / str(pid)).mkdir()
+        if text is not None:
+            (root / str(pid) / "cgroup").write_text(text, encoding="utf-8")
+    return root
+
+
+def _ignore_env(env: dict[str, str], proc: Path, mode: str) -> dict[str, str]:
+    return {
+        **env,
+        "FAKE_PGREP_MODE": mode,
+        "RRUL_SLOT_PROC_ROOT": str(proc),
+        "RRUL_SLOT_IGNORE_UNITS": "irtt-exporter.service",
+    }
+
+
+def test_without_ignore_units_the_irtt_exporter_blocks_every_slot(tmp_path: Path, env: dict[str, str]) -> None:
+    """The defect behind 89 skipped slots: the exporter's own irtt clients read as competing load."""
+    proc = _run(tmp_path, {**env, "FAKE_PGREP_MODE": "irtt"})
+    assert proc.returncode == 75, _diag(proc, tmp_path)
+    assert "competing-load:start" in _result(tmp_path)
+
+
+def test_ignored_unit_clients_do_not_block_the_run(tmp_path: Path, env: dict[str, str]) -> None:
+    root = _proc_tree(tmp_path, {4243: EXPORTER_CGROUP, 4244: EXPORTER_CGROUP})
+    proc = _run(tmp_path, _ignore_env(env, root, "irtt"))
+    assert proc.returncode == 0, _diag(proc, tmp_path)
+    assert "status=complete" in _result(tmp_path)
+
+
+def test_other_load_still_blocks_beside_ignored_clients(tmp_path: Path, env: dict[str, str]) -> None:
+    root = _proc_tree(tmp_path, {4242: SESSION_CGROUP, 4243: EXPORTER_CGROUP, 4244: EXPORTER_CGROUP})
+    proc = _run(tmp_path, _ignore_env(env, root, "irtt-netperf"))
+    assert proc.returncode == 75, _diag(proc, tmp_path)
+    assert "competing-load:start" in _result(tmp_path)
+    assert not _pids(env, "flent")
+
+
+@pytest.mark.parametrize(
+    "cmdline",
+    [
+        "netperf -H 198.51.100.1 -t TCP_MAERTS",
+        "/usr/bin/flent rrul -H 198.51.100.1",
+        "iperf3 -c 198.51.100.1",
+        "sh -c irtt client 198.51.100.7:2112",
+        "/usr/bin/not-irtt client 198.51.100.7:2112",
+    ],
+)
+def test_other_load_inside_the_ignored_unit_still_blocks(tmp_path: Path, env: dict[str, str], cmdline: str) -> None:
+    """Only irtt clients can be ignored: any other load tool counts even when it runs in the listed unit."""
+    root = _proc_tree(tmp_path, {4242: EXPORTER_CGROUP})
+    proc = _run(tmp_path, {**_ignore_env(env, root, "line"), "FAKE_PGREP_LINE": f"4242 {cmdline}"})
+    assert proc.returncode == 75, _diag(proc, tmp_path)
+    assert "competing-load:start" in _result(tmp_path)
+    assert not _pids(env, "flent")
+
+
+def test_irtt_client_outside_the_ignored_unit_still_blocks(tmp_path: Path, env: dict[str, str]) -> None:
+    root = _proc_tree(tmp_path, {4243: SESSION_CGROUP, 4244: EXPORTER_CGROUP})
+    proc = _run(tmp_path, _ignore_env(env, root, "irtt"))
+    assert proc.returncode == 75, _diag(proc, tmp_path)
+    assert "competing-load:start" in _result(tmp_path)
+
+
+def test_unit_name_must_be_a_whole_path_component(tmp_path: Path, env: dict[str, str]) -> None:
+    lookalike = "0::/system.slice/not-irtt-exporter.service\n"
+    root = _proc_tree(tmp_path, {4243: lookalike, 4244: EXPORTER_CGROUP})
+    proc = _run(tmp_path, _ignore_env(env, root, "irtt"))
+    assert proc.returncode == 75, _diag(proc, tmp_path)
+
+
+def test_ended_processes_are_dropped(tmp_path: Path, env: dict[str, str]) -> None:
+    root = _proc_tree(tmp_path, {4244: EXPORTER_CGROUP})   # 4243 exited between pgrep and the cgroup read
+    proc = _run(tmp_path, _ignore_env(env, root, "irtt"))
+    assert proc.returncode == 0, _diag(proc, tmp_path)
+
+
+def test_unreadable_cgroup_fails_closed(tmp_path: Path, env: dict[str, str]) -> None:
+    root = _proc_tree(tmp_path, {4243: None, 4244: EXPORTER_CGROUP})
+    proc = _run(tmp_path, _ignore_env(env, root, "irtt"))
+    assert proc.returncode == 1, _diag(proc, tmp_path)
+    result = _result(tmp_path)
+    assert "status=invalid" in result and "competing-load-check-failed:start:cgroup-unreadable-4243" in result
+    assert not _pids(env, "flent")
+
+
+@pytest.mark.parametrize("units", ["irtt;touch-x.service", "irtt-exporter", "a.service " * 9])
+def test_invalid_ignore_units_are_usage_errors(tmp_path: Path, env: dict[str, str], units: str) -> None:
+    proc = _run(tmp_path, {**env, "RRUL_SLOT_IGNORE_UNITS": units})
+    assert proc.returncode == 2, _diag(proc, tmp_path)
+    assert "RRUL_SLOT_IGNORE_UNITS" in proc.stderr
+    assert not (Path(env["FAKE_DIR"]) / "prom.calls").exists()
+
+
+# --- RRUL_SLOT_VOICE_MAX_PPS: skip while the voice tin is busy -------------------------------------------------------
+
+
+def test_voice_gate_is_off_by_default(tmp_path: Path, env: dict[str, str]) -> None:
+    proc = _run(tmp_path, {**env, "FAKE_VOICE_PPS": "500"})
+    assert proc.returncode == 0, _diag(proc, tmp_path)
+    assert "voice" not in (Path(env["FAKE_DIR"]) / "prom.calls").read_text()
+
+
+def test_busy_voice_tin_skips_before_any_load(tmp_path: Path, env: dict[str, str]) -> None:
+    proc = _run(tmp_path, {**env, "RRUL_SLOT_VOICE_MAX_PPS": "20", "FAKE_VOICE_PPS": "50"})
+    assert proc.returncode == 75, _diag(proc, tmp_path)
+    assert "voice-active:upload=50pps" in _result(tmp_path)
+    assert not _pids(env, "flent") and not _pids(env, "fping")
+
+
+def test_quiet_voice_tin_runs(tmp_path: Path, env: dict[str, str]) -> None:
+    proc = _run(tmp_path, {**env, "RRUL_SLOT_VOICE_MAX_PPS": "20", "FAKE_VOICE_PPS": "3"})
+    assert proc.returncode == 0, _diag(proc, tmp_path)
+    voice = [line for line in (Path(env["FAKE_DIR"]) / "prom.calls").read_text().splitlines() if "voice" in line]
+    assert len(voice) == 1 and 'direction="upload"' in voice[0] and 'wan="wan1"' in voice[0]
+
+
+def test_missing_voice_telemetry_is_invalid(tmp_path: Path, env: dict[str, str]) -> None:
+    proc = _run(tmp_path, {**env, "RRUL_SLOT_VOICE_MAX_PPS": "20", "FAKE_VOICE_MODE": "missing"})
+    assert proc.returncode == 1, _diag(proc, tmp_path)
+    assert "telemetry-missing:voice-gate-upload" in _result(tmp_path)
+    assert not _pids(env, "flent")
+
+
+@pytest.mark.parametrize("pps", ["0", "abc", "100001"])
+def test_invalid_voice_limit_is_a_usage_error(tmp_path: Path, env: dict[str, str], pps: str) -> None:
+    proc = _run(tmp_path, {**env, "RRUL_SLOT_VOICE_MAX_PPS": pps})
+    assert proc.returncode == 2, _diag(proc, tmp_path)
+    assert "RRUL_SLOT_VOICE_MAX_PPS" in proc.stderr

@@ -45,7 +45,13 @@
 #   RRUL_SLOT_OTHER_WANS (space-separated wan labels of other shaped links; the path check requires that their
 #   download bytes do not rise with the test's load; empty, the default, skips that half of the check),
 #   RRUL_SLOT_SHAPER_CONFIG (cake-autorate config read over --shaper-ssh, default
-#   /etc/cake-autorate/config.<RRUL_SLOT_WAN>.sh).
+#   /etc/cake-autorate/config.<RRUL_SLOT_WAN>.sh),
+#   RRUL_SLOT_IGNORE_UNITS (space-separated systemd units, such as an always-on irtt exporter, whose `irtt client`
+#   processes are not competing load: such a pgrep match is skipped when its /proc/PID/cgroup path ends in one of them;
+#   other load tools still count; default empty),
+#   RRUL_SLOT_VOICE_MAX_PPS (skip, exit 75, when the WAN's CAKE voice tin sent this many packets per second or more
+#   upstream during the last 2 minutes, a sign of a call or game in progress; empty, the default, disables the
+#   check).
 # WAN labels: 1-32 characters from A-Z a-z 0-9 _ -.
 #
 # Exit status:
@@ -58,12 +64,13 @@
 #      only STARTS another restore attempt about 600 s after the first hold; that attempt can wait on the helper's lock
 #      and can fail too. Nothing here guarantees recovery: check `wanctl-sweep-cap status` by hand.
 #   124 whole-run deadline reached during the run (owned load torn down)
-#   75 skipped before any load: another run holds the lock, the link is not idle, or other load tools are running
+#   75 skipped before any load: another run holds the lock, the link is not idle, the voice tin is busy, or other load
+#      tools are running
 
 set -uo pipefail
 
 CONFIG_KEYS="HOST IDLE_MS DATA_DIR SHAPER_SSH UNSUITABLE_HOSTS PROM_CMD FLENT_CMD SWEEP_SLOTS SWEEP_CAPS SWEEP_CONTROL
-SWEEP_CAP_CMD WAN OTHER_WANS SHAPER_CONFIG"
+SWEEP_CAP_CMD WAN OTHER_WANS SHAPER_CONFIG IGNORE_UNITS VOICE_MAX_PPS"
 CONFIG_KEYS=${CONFIG_KEYS//$'\n'/ }
 
 die_usage() {
@@ -110,6 +117,9 @@ SWEEP_SLOTS=${RRUL_SLOT_SWEEP_SLOTS-19:35 21:05 22:35}
 SWEEP_CAPS=${RRUL_SLOT_SWEEP_CAPS-620 480}
 SWEEP_CONTROL=${RRUL_SLOT_SWEEP_CONTROL:-780}
 SWEEP_CAP_CMD=${RRUL_SLOT_SWEEP_CAP_CMD:-/usr/local/sbin/wanctl-sweep-cap}
+IGNORE_UNITS=${RRUL_SLOT_IGNORE_UNITS:-}
+VOICE_MAX_PPS=${RRUL_SLOT_VOICE_MAX_PPS:-}
+PROC_ROOT=${RRUL_SLOT_PROC_ROOT:-/proc}   # tests point this at a fake process tree
 
 TEST=rrul
 LENGTH=60              # flent -l: load seconds; flent adds about 5 s of pings before and after
@@ -204,6 +214,15 @@ for w in "${others[@]}"; do
 done
 [[ $SHAPER_CONFIG =~ ^/[A-Za-z0-9._/-]{1,255}$ && $SHAPER_CONFIG != *..* ]] \
   || die_usage "RRUL_SLOT_SHAPER_CONFIG must be an absolute path of plain characters"
+ignore_units=()
+read -r -d '' -a ignore_units <<< "$IGNORE_UNITS" || :
+(( ${#ignore_units[@]} <= 8 )) || die_usage "RRUL_SLOT_IGNORE_UNITS: at most 8 units"
+for u in "${ignore_units[@]}"; do
+  [[ $u =~ ^[A-Za-z0-9@._:-]{1,120}\.(service|scope)$ ]] \
+    || die_usage "RRUL_SLOT_IGNORE_UNITS entry '$u' must be a .service or .scope unit name"
+done
+[[ -z $VOICE_MAX_PPS ]] || uint_in "$VOICE_MAX_PPS" 1 100000 || die_usage "RRUL_SLOT_VOICE_MAX_PPS must be 1-100000"
+[[ $PROC_ROOT =~ ^/[A-Za-z0-9._/-]{0,255}$ && $PROC_ROOT != *..* ]] || die_usage "RRUL_SLOT_PROC_ROOT must be an absolute path"
 for v in LEAD PROM_LAG; do
   uint_in "${!v}" 0 60 || die_usage "RRUL_SLOT_${v}_SEC must be 0-60"
 done
@@ -587,17 +606,70 @@ idle_gate() {
   done
 }
 
+# voice_gate: with RRUL_SLOT_VOICE_MAX_PPS set, skip when the WAN under test's CAKE voice tin sent that many packets
+# per second or more upstream at any point of the last 2 minutes. A call or a game always sends real-time packets
+# upstream, and the upload side carries only this site's own traffic; the download voice tin can hold steady flows
+# that are not interactive. Only traffic the shaper classifies into the voice tin is seen; a call or game classified
+# otherwise is visible only to the idle gate. Checked before the load only: an RRUL run's own marked flows fill the tin.
+voice_gate() {
+  local now mm
+  [[ -n $VOICE_MAX_PPS ]] || return 0
+  now=$(date -u +%s)
+  mm=$(prom_range_minmax \
+       "sum(rate(cake_tin_sent_packets_total{wan=\"$WAN\",direction=\"upload\",tin=\"voice\"}[1m]))" \
+       $((now - 120)) "$now" 15) || finish invalid 1 "telemetry-missing:voice-gate-upload"
+  log "voice gate upload: max ${mm#* } packets/s over 2 min (limit $VOICE_MAX_PPS)"
+  lt "${mm#* }" "$VOICE_MAX_PPS" || finish skipped 75 "voice-active:upload=${mm#* }pps"
+}
+
 # competing_load: exit 0 with the matching process lines when other load tools run, 1 when none run, 2 when the check
 # itself failed (pgrep missing or erroring) with "pgrep-rc-N" on stdout. A failed check must never read as "none".
 # "[c]lient" keeps the pattern from matching its own text in another process's command line, such as a concurrent check.
 competing_load() {
-  local out rc
+  local out rc kept
   out=$(pgrep -a -f -- '(^|/)(flent|netperf) |iperf3 (.* )?-c |irtt [c]lient' 2>>"$RUN/pgrep.err"); rc=$?
   case $rc in
-    0) printf '%s\n' "$out"; return 0 ;;
+    0) ;;
     1) return 1 ;;
     *) echo "pgrep-rc-$rc"; return 2 ;;
   esac
+  kept=$(drop_ignored_units "$out"); rc=$?
+  case $rc in
+    0) [[ -n $kept ]] || return 1
+       printf '%s\n' "$kept"; return 0 ;;
+    *) echo "$kept"; return 2 ;;
+  esac
+}
+
+# drop_ignored_units LINES: print the pgrep lines except `irtt client` processes running in a listed unit
+# (RRUL_SLOT_IGNORE_UNITS).
+# Only irtt clients can be ignored: any other load tool counts even inside a listed unit. A process whose /proc entry
+# is gone has ended and is dropped. Exit 2 with a reason when a line cannot be judged
+# (a malformed PID or an unreadable cgroup file): an unknown process must never read as "not load".
+drop_ignored_units() {
+  local line pid cg l rest path u ignored cmd argv0
+  (( ${#ignore_units[@]} )) || { printf '%s\n' "$1"; return 0; }
+  while IFS= read -r line; do
+    [[ -n $line ]] || continue
+    pid=${line%% *}
+    [[ $pid =~ ^[1-9][0-9]{0,9}$ ]] || { echo "unjudgeable-pid"; return 2; }
+    cmd=${line#* }; argv0=${cmd%% *}
+    if [[ ${argv0##*/} != irtt || $cmd != "$argv0 client"* ]]; then   # not an irtt client: never ignorable
+      printf '%s\n' "$line"; continue
+    fi
+    [[ -e $PROC_ROOT/$pid ]] || continue
+    cg=$PROC_ROOT/$pid/cgroup
+    [[ -r $cg ]] || { echo "cgroup-unreadable-$pid"; return 2; }
+    ignored=0
+    while IFS= read -r l; do
+      rest=${l#*:}; path=${rest#*:}
+      for u in "${ignore_units[@]}"; do
+        [[ $path == */"$u" || $path == */"$u"/* ]] && ignored=1
+      done
+    done < "$cg"
+    (( ignored )) || printf '%s\n' "$line"
+  done <<< "$1"
+  return 0
 }
 
 # no_competing_load STAGE: continue only when the check ran and found nothing
@@ -849,6 +921,7 @@ log "start label=$LABEL mode=$MODE caps=${CAPS[*]} host=$HOST test=$TEST length=
 
 no_competing_load start
 idle_gate
+voice_gate
 
 if [[ -n $SHAPER_SSH ]]; then
   # owned and waited on in the background, so the deadline trap can tear it down at once

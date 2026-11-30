@@ -17,7 +17,9 @@ Grafana dashboard, RRUL and capacity measurement tools, and Silicom bypass-NIC t
 - Only one measurement tool may generate load at a time. `capacity-sweep.sh` and `rrul-slot.sh` look for
   `flent`/`netperf`, a client-mode `iperf3` (`-c`) and `irtt client` with `pgrep -a -f` (`competing_load()` in each
   script) and refuse to start, exit 75, when any is running. A failed `pgrep` check is its own failure outcome, never
-  "no competing load". `fping` is deliberately not in the pattern.
+  "no competing load". `fping` is deliberately not in the pattern. `rrul-slot.sh` skips `irtt client` matches
+  that run in a unit listed in `RRUL_SLOT_IGNORE_UNITS` (judged by `/proc/PID/cgroup`; an unreadable cgroup fails
+  closed; other tools in that unit still count), so an always-on irtt exporter does not block every slot.
 - Installed command and unit names keep their `wanctl-` prefixes; renaming them is a separate decision.
 
 ## Commands
