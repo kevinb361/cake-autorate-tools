@@ -137,14 +137,14 @@ case $1:$2 in
     [ "$mode" = noshaped ] && { echo '[]'; exit 0; }
     series 101.5 780 "$3" "$4" "$5" ;;
   range:*cake_shaped_rate_bps*direction=\"upload\"*) series 8.04 36 "$3" "$4" "$5" ;;
-  q:*timestamp*) [ "$mode" = stale-exporter ] && scalar 120 || scalar 3 ;;
+  q:*timestamp*) [ "$mode" = stale-exporter ] && scalar 120 || scalar "${FAKE_AGE:-3}" ;;
   # context queries; "noctx" answers them with no series
   q:*/300/1e6*|q:*cake_rtt_delta_ms*|q:*cake_congestion_state*|q:*dropped_packets*|q:*peak_delay*)
     [ "$mode" = noctx ] && { echo '[]'; exit 0; }
     case $2 in
       */300/1e6*) scalar 1.25 ;;
       max_over_time*rtt*) scalar 31.5 ;;
-      *rtt*) scalar 2.5 ;;
+      *rtt*) scalar "${FAKE_RTT_AVG:-2.5}" ;;
       *congestion*) scalar 0.25 ;;
       *dropped*) scalar 12 ;;
       *) scalar 4.2 ;;
@@ -1052,3 +1052,74 @@ def test_invalid_voice_limit_is_a_usage_error(tmp_path: Path, env: dict[str, str
     proc = _run(tmp_path, {**env, "RRUL_SLOT_VOICE_MAX_PPS": pps})
     assert proc.returncode == 2, _diag(proc, tmp_path)
     assert "RRUL_SLOT_VOICE_MAX_PPS" in proc.stderr
+
+
+# --- signed context values (rrul-signed-context-20261130) ------------------------------------------------------------
+# cake_rtt_delta_ms is legitimately negative on average; the context columns must record it, while the validation
+# queries (shaper age, tested-WAN and other-WAN bytes) keep rejecting negative and non-numeric values.
+
+
+def test_negative_context_average_is_recorded(tmp_path: Path, env: dict[str, str]) -> None:
+    proc = _run(tmp_path, {**env, "FAKE_RTT_AVG": "-0.218"})
+    assert proc.returncode == 0, _diag(proc, tmp_path)
+    (row,) = _rows(tmp_path)
+    assert row["status"] == "complete" and row["reason"] == "measured", row["reason"]
+    assert row["rtt_delta_avg_ms"] == "-0.218" and row["pre_rtt_delta_avg_ms"] == "-0.218"
+    # the max columns and every other context column are unchanged
+    assert row["rtt_delta_max_ms"] == "31.5" and row["pre_rtt_delta_max_ms"] == "31.5"
+    assert row["household_dl_mbit"] != "" and row["dl_drops"] == "12"
+
+
+@pytest.mark.parametrize(
+    ("raw", "printed"),
+    [
+        ("-0.0004", "0"),
+        ("-0.0006", "-0.001"),
+        ("-1e-9", "0"),
+        ("0", "0"),
+        ("-2.5", "-2.5"),
+        ("-100", "-100"),
+        ("-0.100", "-0.1"),
+        ("1.2346", "1.235"),
+    ],
+)
+def test_context_rounding_never_prints_negative_zero(
+    tmp_path: Path, env: dict[str, str], raw: str, printed: str
+) -> None:
+    proc = _run(tmp_path, {**env, "FAKE_RTT_AVG": raw})
+    assert proc.returncode == 0, _diag(proc, tmp_path)
+    (row,) = _rows(tmp_path)
+    assert row["rtt_delta_avg_ms"] == printed and row["pre_rtt_delta_avg_ms"] == printed
+    assert row["reason"] == "measured"
+    assert "-0," not in (tmp_path / "data" / CSV_NAME).read_text().splitlines()[1] + ","
+
+
+@pytest.mark.parametrize("raw", ["NaN", "+Inf", "-Inf", "abc"])
+def test_non_finite_or_non_numeric_context_is_still_missing(
+    tmp_path: Path, env: dict[str, str], raw: str
+) -> None:
+    proc = _run(tmp_path, {**env, "FAKE_RTT_AVG": raw})
+    assert proc.returncode == 0, _diag(proc, tmp_path)
+    (row,) = _rows(tmp_path)
+    assert row["status"] == "complete"
+    assert row["reason"] == "measured;context-missing:rtt_avg+pre_rtt_avg", row["reason"]
+    assert row["rtt_delta_avg_ms"] == row["pre_rtt_delta_avg_ms"] == ""
+    assert row["rtt_delta_max_ms"] == "31.5"
+
+
+@pytest.mark.parametrize(
+    ("var", "reason"),
+    [
+        ("FAKE_AGE", "telemetry-missing:shaper-freshness"),
+        ("FAKE_WAN_BYTES", "telemetry-missing:wan-bytes"),
+        ("FAKE_OTHER_BYTES", "telemetry-missing:other-wan-bytes"),
+    ],
+)
+@pytest.mark.parametrize("raw", ["-1", "-0.5", "NaN", "abc"])
+def test_validation_queries_still_reject_negative_and_non_numeric(
+    tmp_path: Path, env: dict[str, str], var: str, reason: str, raw: str
+) -> None:
+    proc = _run(tmp_path, {**env, var: raw})
+    (row,) = _rows(tmp_path)
+    assert row["status"] == "invalid" and row["reason"] == reason, (row["status"], row["reason"], _diag(proc, tmp_path))
+    assert all(row[c] == "" for c in MEASURED)

@@ -576,6 +576,16 @@ prom_scalar() {
     | grep -E '^[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$'
 }
 
+# prom_scalar_signed PROMQL TIME: single-series finite signed instant value, or fail.
+# Like prom_scalar but accepts negative values; used by ctx() for context columns where
+# averages can be legitimately negative (e.g., cake_rtt_delta_ms).
+prom_scalar_signed() {
+  local out
+  out=$(timeout -k 2 "$PROM_TIMEOUT" "$PROM_CMD" q "$1" "$2" 2>>"$RUN/prom.err") || return 1
+  jq -er 'if length == 1 then .[0].value[1] else error("expected one series") end' <<< "$out" 2>>"$RUN/prom.err" \
+    | grep -E '^-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$'
+}
+
 # prom_range_minmax PROMQL START END STEP: "min max" over one series, or fail. The series must cover the whole
 # window: every evaluation point START, START+STEP, ... END present, strictly ordered, finite and non-negative.
 prom_range_minmax() {
@@ -768,13 +778,15 @@ flent_stats() {
 
 # ctx PROMQL TIME: one context value rounded to 3 decimals, or nothing. Context is descriptive: a missing value leaves
 # its column empty and is named in the row's reason; it does not invalidate the measurement. Each query is bounded by
-# CTX_TIMEOUT and skipped when it could not finish 10 s before the run's deadline.
+# CTX_TIMEOUT and skipped when it could not finish 10 s before the run's deadline. Uses prom_scalar_signed so that
+# legitimately negative averages (e.g., cake_rtt_delta_ms) are recorded rather than dropped as missing.
 CTX_TIMEOUT=5
 ctx() {
   local v
   (( $(date -u +%s) + CTX_TIMEOUT + 2 + 10 <= DEADLINE )) || return 0
-  v=$(PROM_TIMEOUT=$CTX_TIMEOUT prom_scalar "$1" "$2") && [[ -n $v ]] || return 0
-  printf '%.3f' "$v" | sed -E 's/\.?0+$//'
+  v=$(PROM_TIMEOUT=$CTX_TIMEOUT prom_scalar_signed "$1" "$2") && [[ -n $v ]] || return 0
+  # Format to 3 decimal places, strip trailing zeros, then collapse "-0" to "0".
+  printf '%.3f' "$v" | sed -E 's/\.?0+$//' | sed 's/^\-0$/0/'
 }
 
 # validate_cap I: read the Prometheus telemetry of measured row I and settle its status. Never exits the run.
