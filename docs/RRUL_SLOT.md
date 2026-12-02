@@ -375,6 +375,15 @@ is refused (exit 2) before any query or output; without a record they apply, els
 refused (exit 2) until the WAN is recorded. A failing or missing query command is
 reported as `unavailable` and the table is still written; `--no-passive` skips it.
 
+Every run, failed ones included, also writes `analyzer-status.json` next to the tables (`<data dir>/shadow/`, or the
+`--out-dir` if given; schema `rrul-shadow-status-v1`): `ok`, `finished`, the `table_date` and `table_sha256` of the
+table it wrote (null on failure), `error`, `passive_status`, and `breach_stops_24h`, every `breach-stop` row (any mode)
+that started in the 24 h before it finished. It is a health record for monitoring: nothing here reads it. A monitor
+should check that `finished` is recent, `ok` is true and `table_sha256` matches the table file, not just that a table
+exists: a failed run leaves the previous table in place. Usage errors (including a refused `--wan`) exit before
+anything is written. A run killed outright, or one that cannot write the status file (the analyzer then exits 1), leaves
+the previous record, so treat an old or unparsable record as a failure.
+
 Rule per hour, over sweep rows of the last `--window-days` (default 14):
 
 - **Usable rows** are complete, from a sweep whose restore was `ok` and whose pre-sweep household rate is known and at

@@ -4,12 +4,13 @@ Every file here comes from wanctl (GPL-2.0) unless it is listed as new. "Source 
 the SHA-256 of the source file at the named wanctl commit:
 
 - `7677720f` is wanctl main, `7677720f1b123512b6a59ec6f271338c851064cf`.
-- `13b1cf44` and `e4a6115d` are earlier wanctl commits. Four files come from them:
-  - the shadow analyzer (13b1cf44) and the rrul-slot timer (e4a6115d) are the versions that were actually installed
-    when this repository was cut on 2026-10-25. The installed copies were hash-checked against these blobs before
-    extraction;
-  - the analyzer's test and `docs/RRUL_SLOT.md` were taken from 13b1cf44 to stay compatible with that analyzer. They
-    are not installed files and were not observed running.
+- `13b1cf44` and `e4a6115d` are earlier wanctl commits. The shadow analyzer (13b1cf44) and the rrul-slot timer
+  (e4a6115d) were the versions actually installed when this repository was cut on 2026-10-25; the installed copies
+  were hash-checked against these blobs before extraction. The analyzer, its test and `docs/RRUL_SLOT.md` were later
+  updated to `21c84d58` (edit D); the timer stays at e4a6115d. The test and doc are not installed files and were not
+  observed running.
+- `21c84d58` is a later wanctl commit, `21c84d581a569ac58b87184bc3e0a851f335a695` ("phase 3 ceiling apply, shipped
+  disabled"). Only its analyzer status record is used here (edit D).
 - `40c12f4c` is a later wanctl commit, `40c12f4c37fd4d0a08f144fcc2bf1d87c94ddcb9` ("fold every SUMMARY tick into
   durable bridge counters"). The bridge, the exporter and their tests were updated to it after the first extraction,
   and the bufferbloat parity counter came with it (edit I).
@@ -42,7 +43,7 @@ the SHA-256 of the source file at the named wanctl commit:
 | `deploy/systemd/silicom-bypass-init.service` | same | 7677720f | a6a19d5d4b88 | verbatim |
 | `deploy/systemd/silicom-bypass-watchdog@.service` | same | 7677720f | 9a94d62e2d28 | verbatim |
 | `scripts/rrul-slot.sh` | same | 7677720f | 9d4d71d88596 | edited (K, M) |
-| `scripts/rrul_shadow_analyzer.py` | same | **13b1cf44** | a6134e7dff5f | edited (D, K, M) |
+| `scripts/rrul_shadow_analyzer.py` | same | **21c84d58** | 3ee67e3213d7 | edited (D, K, M) |
 | `deploy/rrul-slot/env.example` | same | 7677720f | c38f71a81c8c | edited (M) |
 | `deploy/rrul-slot/wanctl-rrul-slot.service` | same | 7677720f | e1d340ec8ef8 | verbatim |
 | `deploy/rrul-slot/wanctl-rrul-slot.timer` | same | **e4a6115d** | 47bc133d06b9 | verbatim (E) |
@@ -54,7 +55,7 @@ the SHA-256 of the source file at the named wanctl commit:
 | `deploy/capacity-sweep/wanctl-capacity-sweep.service` | same | 7677720f | 2e4b7b167d54 | verbatim |
 | `deploy/capacity-sweep/wanctl-capacity-sweep.timer` | same | 7677720f | 9a36b85137b1 | verbatim |
 | `deploy/monitoring/grafana/network-cake.json` | same | 7677720f | 271ae93cad0b | verbatim |
-| `docs/RRUL_SLOT.md` | same | **13b1cf44** | 4b3ec9fa8a44 | edited (D, K, M) |
+| `docs/RRUL_SLOT.md` | same | **21c84d58** | 39f616a2934d | edited (D, K, M) |
 | `docs/CAPACITY_SWEEP.md` | same | 7677720f | 1bb690f27998 | edited (M) |
 | `docs/SILICOM-BYPASS.md` | same | 7677720f | 6a2b68268213 | rewritten (F) |
 | `docs/cake-on-mikrotik.md` | wanctl docs (cited inside) | 7677720f | — | new |
@@ -66,7 +67,7 @@ the SHA-256 of the source file at the named wanctl commit:
 | `tests/test_capacity_sweep.py` | same | 7677720f | f8f594528ee9 | edited (K, M) |
 | `tests/test_rrul_slot.py` | same | 7677720f | 68ad1a29707e | edited (K, M) |
 | `tests/test_rrul_slot_sweep.py` | same | 7677720f | b0b865103b35 | edited (K) |
-| `tests/test_rrul_shadow_analyzer.py` | same | **13b1cf44** | 0115d5614a8e | edited (D, M) |
+| `tests/test_rrul_shadow_analyzer.py` | same | **21c84d58** | 5e3e215d3eaf | edited (D, M) |
 | `tests/test_silicom_bypass_cli.py` | same | 7677720f | 71f5510030ae | edited (G) |
 | `tests/__init__.py`, `tests/fixtures/cake-tc/{att,spectrum}.json` | same | 7677720f | 84a3178c97cd, 0ae0c7d31cdb, 75d286691943 | verbatim |
 | `advise/autorate-advise`, `advise/README.md`, `tests/test_autorate_advise.py` | — | — | — | new |
@@ -83,8 +84,11 @@ the SHA-256 of the source file at the named wanctl commit:
 - **C.** The two per-WAN bridge units, which differed only in `Environment=` values, became the template
   `cake-autorate-state-bridge@.service` plus an `EnvironmentFile` example with placeholders.
 - **D.** The installed shadow analyzer was the 13b1cf44 version. wanctl main later added a status record
-  (`21c84d58`) used by a ceiling applier that is not part of this repository. The analyzer's doc and tests come from
-  the same commit as the analyzer.
+  (`21c84d58`, which also added a ceiling applier that is not part of this repository). That status record is now
+  folded in: the analyzer, its test and `docs/RRUL_SLOT.md` are the 21c84d58 versions with every reference to
+  the applier removed, and the record is described as a monitoring health record. The analyzer therefore no longer
+  matches the 13b1cf44 file that was installed; the analysis itself is unchanged. One addition beyond 21c84d58: the
+  "rows but no recorded WAN" refusal (edit M, exit 2) also writes a failed status record.
 - **E.** The installed timer was the e4a6115d version, which has day slots only. The installed host also had a local
   timer drop-in, not reproduced here. wanctl main later added three evening `OnCalendar=` lines to the file. Add
   `OnCalendar=` lines, or a drop-in, for any sweep slots you use, and keep them equal to `RRUL_SLOT_SWEEP_SLOTS`.
